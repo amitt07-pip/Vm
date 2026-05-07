@@ -156,7 +156,7 @@ USER_ACCESS = {
     7103743713: [2],
 }
 ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY", "default_key_change_me_32bytes!")
-TRONGRID_API_KEY = os.getenv("TRONGRID_API_KEY", "")
+TRONGRID_API_KEY = "8bad611b-9c5f-4b5c-8561-7531e370ab27"
 
 wallet_balances_cache = {}
 wallet_cache_initialized = False  # Flag to track if cache has been initialized on first run
@@ -370,6 +370,16 @@ TOKENS = {
         }
     }
 }
+
+SYMBOL_TO_NETWORK = {v["symbol"]: k for k, v in NETWORKS.items()}
+
+
+def resolve_network(network_or_symbol: str) -> str:
+    """Resolve a token symbol (e.g. 'TRX') to its network key (e.g. 'TRON')."""
+    if network_or_symbol in NETWORKS:
+        return network_or_symbol
+    return SYMBOL_TO_NETWORK.get(network_or_symbol, network_or_symbol)
+
 
 ERC20_ABI = [
     {
@@ -1035,21 +1045,30 @@ class BalanceChecker:
     @staticmethod
     async def get_tron_balance(address: str) -> dict:
         import aiohttp
-        headers = {}
-        if TRONGRID_API_KEY:
-            headers["TRON-PRO-API-KEY"] = TRONGRID_API_KEY
-        async with aiohttp.ClientSession() as session:
-            url = f"{NETWORKS['TRON']['rpc']}/v1/accounts/{address}"
-            async with session.get(url, headers=headers) as resp:
-                data = await resp.json()
-                if "data" in data and len(data["data"]) > 0:
-                    balance = data["data"][0].get("balance", 0)
-                    return {
-                        "balance": str(Decimal(balance) / Decimal(10 ** 6)),
-                        "symbol": "TRX",
-                        "raw_balance": balance
-                    }
-                return {"balance": "0", "symbol": "TRX"}
+        import asyncio
+        headers = {"TRON-PRO-API-KEY": TRONGRID_API_KEY}
+        for attempt in range(3):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    url = f"{NETWORKS['TRON']['rpc']}/v1/accounts/{address}"
+                    async with session.get(url, headers=headers) as resp:
+                        if resp.status == 429:
+                            await asyncio.sleep(2 ** attempt)
+                            continue
+                        data = await resp.json()
+                        if "data" in data and len(data["data"]) > 0:
+                            balance = data["data"][0].get("balance", 0)
+                            return {
+                                "balance": str(Decimal(balance) / Decimal(10 ** 6)),
+                                "symbol": "TRX",
+                                "raw_balance": balance
+                            }
+                        return {"balance": "0", "symbol": "TRX"}
+            except Exception as e:
+                logger.error(f"Error getting TRX balance (attempt {attempt + 1}): {e}")
+                if attempt < 2:
+                    await asyncio.sleep(2 ** attempt)
+        return {"balance": "0", "symbol": "TRX", "error": "Rate limited"}
 
     @staticmethod
     async def get_ltc_balance(address: str) -> dict:
@@ -1108,28 +1127,33 @@ class BalanceChecker:
     @staticmethod
     async def get_tron_token_balance(address: str, token_address: str) -> dict:
         import aiohttp
-        try:
-            headers = {}
-            if TRONGRID_API_KEY:
-                headers["TRON-PRO-API-KEY"] = TRONGRID_API_KEY
-            async with aiohttp.ClientSession() as session:
-                url = f"{NETWORKS['TRON']['rpc']}/v1/accounts/{address}"
-                async with session.get(url, headers=headers) as resp:
-                    data = await resp.json()
-                    if "data" in data and len(data["data"]) > 0:
-                        trc20 = data["data"][0].get("trc20", [])
-                        for token in trc20:
-                            if token_address in token:
-                                balance = int(token[token_address])
-                                return {
-                                    "balance": str(Decimal(balance) / Decimal(10 ** 6)),
-                                    "symbol": "USDT",
-                                    "raw_balance": balance
-                                }
-                    return {"balance": "0", "symbol": "USDT", "raw_balance": 0}
-        except Exception as e:
-            logger.error(f"Error getting Tron token balance: {e}")
-            return {"balance": "0", "symbol": "USDT", "error": str(e)}
+        import asyncio
+        headers = {"TRON-PRO-API-KEY": TRONGRID_API_KEY}
+        for attempt in range(3):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    url = f"{NETWORKS['TRON']['rpc']}/v1/accounts/{address}"
+                    async with session.get(url, headers=headers) as resp:
+                        if resp.status == 429:
+                            await asyncio.sleep(2 ** attempt)
+                            continue
+                        data = await resp.json()
+                        if "data" in data and len(data["data"]) > 0:
+                            trc20 = data["data"][0].get("trc20", [])
+                            for token in trc20:
+                                if token_address in token:
+                                    balance = int(token[token_address])
+                                    return {
+                                        "balance": str(Decimal(balance) / Decimal(10 ** 6)),
+                                        "symbol": "USDT",
+                                        "raw_balance": balance
+                                    }
+                        return {"balance": "0", "symbol": "USDT", "raw_balance": 0}
+            except Exception as e:
+                logger.error(f"Error getting Tron token balance (attempt {attempt + 1}): {e}")
+                if attempt < 2:
+                    await asyncio.sleep(2 ** attempt)
+        return {"balance": "0", "symbol": "USDT", "error": "Rate limited"}
 
     @staticmethod
     async def get_token_balance(
@@ -5024,7 +5048,7 @@ async def start_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-    network = query.data.split("_")[1]
+    network = resolve_network(query.data.split("_")[1])
     user_id = query.from_user.id
     wallet = db.get_wallet(user_id, network)
     info = NETWORKS[network]
@@ -5232,7 +5256,8 @@ async def receive_withdraw_amount(
         return WITHDRAW_AMOUNT
 
     context.user_data["withdraw_amount"] = amount
-    network = context.user_data.get("withdraw_network")
+    network = resolve_network(context.user_data.get("withdraw_network", ""))
+    context.user_data["withdraw_network"] = network
     token = context.user_data.get("withdraw_token")
     address = context.user_data.get("withdraw_address")
     token_address = context.user_data.get("withdraw_contract") or context.user_data.get("withdraw_token_address")
@@ -5308,7 +5333,8 @@ async def receive_withdraw_address(
 ):
     address = update.message.text.strip()
     chat_id = update.message.chat_id  # Get chat_id before any deletions
-    network = context.user_data.get("withdraw_network")
+    network = resolve_network(context.user_data.get("withdraw_network", ""))
+    context.user_data["withdraw_network"] = network
     amount = context.user_data.get("withdraw_amount")
     token = context.user_data.get("withdraw_token")
     token_address = context.user_data.get("withdraw_token_address")
@@ -5431,7 +5457,7 @@ async def execute_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return ConversationHandler.END
 
-    network = withdrawal["network"]
+    network = resolve_network(withdrawal["network"])
     amount = withdrawal["amount"]
     address = withdrawal["address"]
     token = withdrawal.get("token")
