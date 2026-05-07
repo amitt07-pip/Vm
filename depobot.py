@@ -1,13 +1,22 @@
 import os
+import io
 import json
 import sqlite3
 import logging
 import hashlib
 import base64
+import asyncio
+import aiohttp
 from typing import Optional
 from decimal import Decimal
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+try:
+    import qrcode
+    QR_AVAILABLE = True
+except ImportError:
+    QR_AVAILABLE = False
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -26,23 +35,143 @@ from tronpy.keys import PrivateKey as TronPrivateKey
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 
+# Configure logging - cleaner output
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%H:%M:%S",
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+import traceback
+
+# Suppress noisy HTTP request logs from httpx and telegram
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("telegram").setLevel(logging.WARNING)
+logging.getLogger("telegram.ext").setLevel(logging.WARNING)
+
+ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+
+
+def get_banner_path(name: str) -> str:
+    """Get the path to a banner image."""
+    return os.path.join(ASSETS_DIR, f"{name}.png")
+
+
+def generate_qr_code(data: str) -> io.BytesIO:
+    """Generate a QR code image for the given data and return as BytesIO."""
+    if not QR_AVAILABLE:
+        return None
+    try:
+        qr = qrcode.QRCode(
+            version=1,
+            error_correction=qrcode.constants.ERROR_CORRECT_L,
+            box_size=10,
+            border=4,
+        )
+        qr.add_data(data)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        bio = io.BytesIO()
+        img.save(bio, format="PNG")
+        bio.seek(0)
+        return bio
+    except Exception as e:
+        logger.warning(f"QR code generation failed: {e}")
+        return None
+
+
+async def edit_message_caption(query, caption: str, reply_markup):
+    """Edit only the message caption and keyboard (keeps same image). For menu navigation within same section."""
+    try:
+        if query.message.photo:
+            await query.message.edit_caption(
+                caption=caption,
+                parse_mode="Markdown",
+                reply_markup=reply_markup
+            )
+        else:
+            await query.message.edit_text(
+                text=caption,
+                parse_mode="Markdown",
+                reply_markup=reply_markup
+            )
+    except Exception:
+        pass
+
+
+async def send_new_message_with_banner(query, banner_name: str, caption: str, reply_markup):
+    """Delete current message and send new one with banner image. For changing sections or returning to main menu."""
+    chat_id = query.message.chat_id
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+    
+    banner_path = get_banner_path(banner_name)
+    if os.path.exists(banner_path):
+        with open(banner_path, "rb") as photo:
+            await query.get_bot().send_photo(
+                chat_id=chat_id,
+                photo=photo,
+                caption=caption,
+                parse_mode="Markdown",
+                reply_markup=reply_markup
+            )
+    else:
+        await query.get_bot().send_message(
+            chat_id=chat_id,
+            text=caption,
+            parse_mode="Markdown",
+            reply_markup=reply_markup
+        )
+
+
+async def edit_message_with_banner(
+    query, banner_name: str, caption: str, reply_markup
+):
+    """Edit the message caption and keyboard. Falls back to delete/send if needed."""
+    try:
+        if query.message.photo:
+            await query.message.edit_caption(
+                caption=caption,
+                parse_mode="Markdown",
+                reply_markup=reply_markup
+            )
+        else:
+            await query.message.edit_text(
+                text=caption,
+                parse_mode="Markdown",
+                reply_markup=reply_markup
+            )
+    except Exception:
+        await send_new_message_with_banner(query, banner_name, caption, reply_markup)
+
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ALLOWED_USER_ID = 7338429782
 ALLOWED_CHAT_ID = -1002215462357
+
+USER_ACCESS = {
+    7338429782: [1, 2],
+    7103743713: [2],
+}
 ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY", "default_key_change_me_32bytes!")
+TRONGRID_API_KEY = os.getenv("TRONGRID_API_KEY", "")
 
 wallet_balances_cache = {}
+wallet_cache_initialized = False  # Flag to track if cache has been initialized on first run
+notification_cooldowns = {}  # Track last notification time per token to prevent spam
+notifications_enabled = True  # Global flag to enable/disable deposit notifications
 
 NETWORKS = {
     "ETH": {
         "name": "Ethereum",
-        "rpc": "https://eth.llamarpc.com",
+        "rpc": "https://ethereum.publicnode.com",
+        "rpc_fallbacks": [
+            "https://1rpc.io/eth",
+            "https://eth.drpc.org",
+            "https://rpc.builder0x69.io"
+        ],
         "chain_id": 1,
         "symbol": "ETH",
         "explorer": "https://etherscan.io",
@@ -52,6 +181,11 @@ NETWORKS = {
     "BSC": {
         "name": "BNB Chain",
         "rpc": "https://bsc-dataseed.binance.org",
+        "rpc_fallbacks": [
+            "https://bsc-dataseed1.defibit.io",
+            "https://bsc-dataseed1.ninicoin.io",
+            "https://bsc.publicnode.com"
+        ],
         "chain_id": 56,
         "symbol": "BNB",
         "explorer": "https://bscscan.com",
@@ -60,7 +194,16 @@ NETWORKS = {
     },
     "POLYGON": {
         "name": "Polygon",
-        "rpc": "https://polygon-rpc.com",
+        "rpc": "https://polygon-bor-rpc.publicnode.com",
+        "rpc_fallbacks": [
+            "https://polygon.publicnode.com",
+            "https://1rpc.io/matic",
+            "https://polygon-rpc.com",
+            "https://rpc-mainnet.maticvigil.com",
+            "https://matic-mainnet.chainstacklabs.com",
+            "https://polygon.blockpi.network/v1/rpc/public",
+            "https://rpc.ankr.com/polygon"
+        ],
         "chain_id": 137,
         "symbol": "MATIC",
         "explorer": "https://polygonscan.com",
@@ -70,6 +213,10 @@ NETWORKS = {
     "SOLANA": {
         "name": "Solana",
         "rpc": "https://api.mainnet-beta.solana.com",
+        "rpc_fallbacks": [
+            "https://solana.publicnode.com",
+            "https://solana-mainnet.rpc.extrnode.com"
+        ],
         "symbol": "SOL",
         "explorer": "https://solscan.io",
         "type": "solana",
@@ -78,6 +225,7 @@ NETWORKS = {
     "TRON": {
         "name": "Tron",
         "rpc": "https://api.trongrid.io",
+        "rpc_fallbacks": [],
         "symbol": "TRX",
         "explorer": "https://tronscan.org",
         "type": "tron",
@@ -86,12 +234,35 @@ NETWORKS = {
     "LTC": {
         "name": "Litecoin",
         "rpc": "https://ltc.getblock.io/mainnet/",
+        "rpc_fallbacks": [],
         "symbol": "LTC",
         "explorer": "https://blockchair.com/litecoin",
         "type": "ltc",
         "icon": "\U0001F315"
     }
 }
+
+# Helper function to get Web3 with retry and fallback
+def get_web3_with_retry(network: str, max_retries: int = 3):
+    """Get a Web3 instance, trying fallback RPCs if the primary fails."""
+    network_info = NETWORKS.get(network)
+    if not network_info:
+        return None
+    
+    rpcs = [network_info["rpc"]] + network_info.get("rpc_fallbacks", [])
+    
+    for rpc in rpcs:
+        try:
+            w3 = Web3(Web3.HTTPProvider(rpc, request_kwargs={'timeout': 10}))
+            # Test connection
+            w3.eth.block_number
+            return w3
+        except Exception as e:
+            logger.warning(f"RPC {rpc} failed: {e}, trying next...")
+            continue
+    
+    # If all fail, return the primary anyway (let the caller handle the error)
+    return Web3(Web3.HTTPProvider(network_info["rpc"]))
 
 TOKENS = {
     "ETH": {
@@ -159,6 +330,10 @@ TOKENS = {
             "TRON": {
                 "address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
                 "decimals": 6
+            },
+            "SOLANA": {
+                "address": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+                "decimals": 6
             }
         }
     },
@@ -183,6 +358,15 @@ TOKENS = {
                 "address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
                 "decimals": 6
             }
+        }
+    },
+    "LTC": {
+        "name": "Litecoin",
+        "symbol": "LTC",
+        "icon": "\U0001F315",
+        "native": True,
+        "networks": {
+            "LTC": {"native": True, "decimals": 8}
         }
     }
 }
@@ -221,13 +405,208 @@ ERC20_ABI = [
     }
 ]
 
-WITHDRAW_AMOUNT, WITHDRAW_ADDRESS, WITHDRAW_CONFIRM = range(3)
+WITHDRAW_TOKEN, WITHDRAW_NETWORK, WITHDRAW_CONFIRM_SELECTION, WITHDRAW_AMOUNT, WITHDRAW_ADDRESS, WITHDRAW_CONFIRM = range(6)
+DEPOSIT_TOKEN, DEPOSIT_NETWORK, DEPOSIT_CONFIRM_SELECTION = range(6, 9)
+GENERATE_NETWORK, GENERATE_CONFIRM = range(9, 11)
+BALANCE_NETWORK = 11
+CONVERT_FROM_ASSET, CONVERT_TO_ASSET, CONVERT_AMOUNT_AI = range(12, 15)
+WITHDRAW_QUICK_NETWORK = 15
 
 pending_withdrawals = {}
 
+TOKEN_ALIASES = {
+    "usdt": "USDT", "tether": "USDT", "usd tether": "USDT", "ut": "USDT",
+    "tether usd": "USDT", "usdt trc20": "USDT", "usdt bep20": "USDT", "usdterc20": "USDT",
+    "usdc": "USDC", "usd coin": "USDC", "circle": "USDC", "uc": "USDC",
+    "usd": "USDT", "dollar": "USDT", "dollars": "USDT",
+    "eth": "ETH", "ethereum": "ETH", "ether": "ETH", "etherium": "ETH", "etherem": "ETH",
+    "bnb": "BNB", "binance": "BNB", "binance coin": "BNB", "bsc": "BNB",
+    "matic": "MATIC", "polygon": "MATIC", "pol": "MATIC", "poly": "MATIC",
+    "sol": "SOL", "solana": "SOL", "solan": "SOL",
+    "trx": "TRX", "tron": "TRX", "tronix": "TRX", "trn": "TRX",
+    "ltc": "LTC", "litecoin": "LTC", "lite coin": "LTC", "lite": "LTC", "lc": "LTC",
+}
+
+NETWORK_ALIASES = {
+    "eth": "ETH", "ethereum": "ETH", "eth mainnet": "ETH", "ethereum mainnet": "ETH",
+    "erc20": "ETH", "erc-20": "ETH", "etherium": "ETH", "etherem": "ETH", "ether": "ETH",
+    "bsc": "BSC", "binance": "BSC", "binance smart chain": "BSC", "bnb chain": "BSC", "bnb": "BSC",
+    "bep20": "BSC", "bep-20": "BSC", "bnb smart chain": "BSC", "smartchain": "BSC", "binance chain": "BSC",
+    "polygon": "POLYGON", "matic": "POLYGON", "poly": "POLYGON", "pol": "POLYGON",
+    "matic network": "POLYGON", "polygon mainnet": "POLYGON", "polyg": "POLYGON",
+    "solana": "SOLANA", "sol": "SOLANA", "solan": "SOLANA",
+    "tron": "TRON", "trx": "TRON", "trc20": "TRON", "trc-20": "TRON", "tronix": "TRON", "trn": "TRON",
+    "ltc": "LTC", "litecoin": "LTC", "lite": "LTC", "lite coin": "LTC",
+}
+
+def detect_token_from_text(text: str):
+    """Detect token from user input with fuzzy matching."""
+    text_lower = text.lower().strip()
+    if text_lower in TOKEN_ALIASES:
+        return TOKEN_ALIASES[text_lower]
+    for token in TOKENS.keys():
+        if token.lower() == text_lower:
+            return token
+    for alias, token in TOKEN_ALIASES.items():
+        if alias in text_lower or text_lower in alias:
+            return token
+    return None
+
+def detect_network_from_text(text: str):
+    """Detect network from user input with fuzzy matching."""
+    text_lower = text.lower().strip()
+    if text_lower in NETWORK_ALIASES:
+        return NETWORK_ALIASES[text_lower]
+    for network in NETWORKS.keys():
+        if network.lower() == text_lower:
+            return network
+    for alias, network in NETWORK_ALIASES.items():
+        if alias in text_lower or text_lower in alias:
+            return network
+    return None
+
+def get_available_networks_for_token(token: str):
+    """Get list of networks that support a given token."""
+    token_info = TOKENS.get(token)
+    if not token_info:
+        return []
+    return list(token_info.get("networks", {}).keys())
+
+def detect_network_from_address(address: str):
+    """Detect network type from wallet address format.
+    
+    Returns:
+        - Single network key (e.g., 'TRON', 'SOLANA', 'LTC') if uniquely identifiable
+        - List of possible networks (e.g., ['ETH', 'BSC', 'POLYGON']) for EVM addresses
+        - None if address format is not recognized
+    """
+    address = address.strip()
+    
+    if address.startswith('T') and len(address) == 34:
+        return 'TRON'
+    
+    if address.startswith('L') or address.startswith('M') or address.startswith('ltc1'):
+        if len(address) >= 26 and len(address) <= 62:
+            return 'LTC'
+    
+    if len(address) >= 32 and len(address) <= 44:
+        import re
+        if re.match(r'^[1-9A-HJ-NP-Za-km-z]+$', address):
+            if not address.startswith('0x') and not address.startswith('T'):
+                return 'SOLANA'
+    
+    if address.startswith('0x') and len(address) == 42:
+        return ['ETH', 'BSC', 'POLYGON']
+    
+    return None
+
+def is_valid_address(address: str, network: str) -> bool:
+    """Validate if address format is correct for the given network."""
+    address = address.strip()
+    
+    if network in ['ETH', 'BSC', 'POLYGON']:
+        return address.startswith('0x') and len(address) == 42
+    elif network == 'TRON':
+        return address.startswith('T') and len(address) == 34
+    elif network == 'SOLANA':
+        import re
+        return len(address) >= 32 and len(address) <= 44 and re.match(r'^[1-9A-HJ-NP-Za-km-z]+$', address)
+    elif network == 'LTC':
+        return (address.startswith('L') or address.startswith('M') or address.startswith('ltc1')) and len(address) >= 26
+    
+    return False
+
+COINGECKO_IDS = {
+    "ETH": "ethereum",
+    "BNB": "binancecoin",
+    "MATIC": "matic-network",
+    "SOL": "solana",
+    "TRX": "tron",
+    "LTC": "litecoin",
+    "USDT": "tether",
+    "USDC": "usd-coin",
+}
+
+
+class PriceFetcher:
+    # Cache for prices with timestamp
+    _price_cache = {}
+    _cache_ttl = 300  # 5 minutes cache
+    
+    # Fallback prices (approximate, updated periodically)
+    FALLBACK_PRICES = {
+        "ETH": Decimal("3200"),
+        "BNB": Decimal("600"),
+        "MATIC": Decimal("0.5"),
+        "SOL": Decimal("180"),
+        "TRX": Decimal("0.12"),
+        "LTC": Decimal("100"),
+        "USDT": Decimal("1.0"),
+        "USDC": Decimal("1.0"),
+    }
+    
+    @staticmethod
+    async def get_price(asset: str) -> Decimal:
+        if asset in ["USDT", "USDC"]:
+            return Decimal("1.0")
+        
+        # Check cache first
+        import time
+        cache_key = asset
+        if cache_key in PriceFetcher._price_cache:
+            cached_price, cached_time = PriceFetcher._price_cache[cache_key]
+            if time.time() - cached_time < PriceFetcher._cache_ttl:
+                return cached_price
+        
+        cg_id = COINGECKO_IDS.get(asset)
+        if not cg_id:
+            return PriceFetcher.FALLBACK_PRICES.get(asset, Decimal("0"))
+        
+        try:
+            url = f"https://api.coingecko.com/api/v3/simple/price?ids={cg_id}&vs_currencies=usd"
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, timeout=10) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        price = data.get(cg_id, {}).get("usd", 0)
+                        if price > 0:
+                            price_decimal = Decimal(str(price))
+                            # Cache the price
+                            PriceFetcher._price_cache[cache_key] = (price_decimal, time.time())
+                            return price_decimal
+        except Exception as e:
+            logger.warning(f"CoinGecko API error for {asset}: {e}")
+        
+        # Return fallback price if API fails
+        return PriceFetcher.FALLBACK_PRICES.get(asset, Decimal("0"))
+
+    @staticmethod
+    async def get_conversion_rate(from_asset: str, to_asset: str) -> Decimal:
+        if from_asset == to_asset:
+            return Decimal("1.0")
+        if from_asset in ["USDT", "USDC"] and to_asset in ["USDT", "USDC"]:
+            return Decimal("1.0")
+        from_price = await PriceFetcher.get_price(from_asset)
+        to_price = await PriceFetcher.get_price(to_asset)
+        if to_price == 0:
+            return Decimal("0")
+        return from_price / to_price
+
+    @staticmethod
+    async def calculate_conversion(from_asset: str, to_asset: str,
+                                   amount: Decimal) -> tuple:
+        rate = await PriceFetcher.get_conversion_rate(from_asset, to_asset)
+        if rate == 0:
+            return Decimal("0"), "0"
+        to_amount = amount * rate
+        to_amount = to_amount.quantize(Decimal("0.000001"))
+        return to_amount, str(rate)
+
 
 class WalletDatabase:
-    def __init__(self, db_path: str = "wallets.db"):
+    def __init__(self, db_path: str = None):
+        if db_path is None:
+            db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wallets.db")
         self.db_path = db_path
         self.init_db()
 
@@ -241,10 +620,22 @@ class WalletDatabase:
                 network TEXT NOT NULL,
                 address TEXT NOT NULL,
                 encrypted_private_key TEXT NOT NULL,
+                interface_id INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(user_id, network)
+                UNIQUE(user_id, network, interface_id)
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id INTEGER PRIMARY KEY,
+                current_interface INTEGER NOT NULL DEFAULT 1,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("PRAGMA table_info(wallets)")
+        columns = [col[1] for col in cursor.fetchall()]
+        if "interface_id" not in columns:
+            cursor.execute("ALTER TABLE wallets ADD COLUMN interface_id INTEGER NOT NULL DEFAULT 1")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS transactions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -256,6 +647,41 @@ class WalletDatabase:
                 destination TEXT,
                 token_address TEXT,
                 status TEXT DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS internal_balances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                asset TEXT NOT NULL,
+                balance TEXT NOT NULL DEFAULT '0',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(user_id, asset)
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                asset TEXT NOT NULL,
+                tx_type TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                network TEXT,
+                tx_hash TEXT,
+                from_asset TEXT,
+                to_asset TEXT,
+                rate TEXT,
+                status TEXT DEFAULT 'completed',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS master_wallets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                network TEXT NOT NULL UNIQUE,
+                address TEXT NOT NULL,
+                encrypted_private_key TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -327,6 +753,125 @@ class WalletDatabase:
         )
         conn.commit()
         conn.close()
+
+    def get_internal_balance(self, user_id: int, asset: str) -> Decimal:
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT balance FROM internal_balances WHERE user_id = ? AND asset = ?",
+            (user_id, asset)
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if row:
+            return Decimal(row[0])
+        return Decimal("0")
+
+    def get_all_internal_balances(self, user_id: int) -> dict:
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT asset, balance FROM internal_balances WHERE user_id = ?",
+            (user_id,)
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return {row[0]: Decimal(row[1]) for row in rows}
+
+    def update_internal_balance(self, user_id: int, asset: str, new_balance: Decimal):
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT OR REPLACE INTO internal_balances (user_id, asset, balance, updated_at) "
+            "VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            (user_id, asset, str(new_balance))
+        )
+        conn.commit()
+        conn.close()
+
+    def credit_balance(self, user_id: int, asset: str, amount: Decimal,
+                       tx_type: str, network: str = None, tx_hash: str = None):
+        current = self.get_internal_balance(user_id, asset)
+        new_balance = current + amount
+        self.update_internal_balance(user_id, asset, new_balance)
+        self.log_ledger(user_id, asset, tx_type, str(amount), network, tx_hash)
+        return new_balance
+
+    def debit_balance(self, user_id: int, asset: str, amount: Decimal,
+                      tx_type: str, network: str = None, tx_hash: str = None) -> bool:
+        current = self.get_internal_balance(user_id, asset)
+        if current < amount:
+            return False
+        new_balance = current - amount
+        self.update_internal_balance(user_id, asset, new_balance)
+        self.log_ledger(user_id, asset, tx_type, str(-amount), network, tx_hash)
+        return True
+
+    def log_ledger(self, user_id: int, asset: str, tx_type: str, amount: str,
+                   network: str = None, tx_hash: str = None,
+                   from_asset: str = None, to_asset: str = None, rate: str = None):
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO ledger (user_id, asset, tx_type, amount, network, tx_hash, "
+            "from_asset, to_asset, rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, asset, tx_type, amount, network, tx_hash, from_asset, to_asset, rate)
+        )
+        conn.commit()
+        conn.close()
+
+    def convert_balance(self, user_id: int, from_asset: str, to_asset: str,
+                        from_amount: Decimal, to_amount: Decimal, rate: str) -> bool:
+        current_from = self.get_internal_balance(user_id, from_asset)
+        if current_from < from_amount:
+            return False
+        new_from = current_from - from_amount
+        self.update_internal_balance(user_id, from_asset, new_from)
+        current_to = self.get_internal_balance(user_id, to_asset)
+        new_to = current_to + to_amount
+        self.update_internal_balance(user_id, to_asset, new_to)
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO ledger (user_id, asset, tx_type, amount, from_asset, to_asset, rate) "
+            "VALUES (?, ?, 'convert', ?, ?, ?, ?)",
+            (user_id, to_asset, str(to_amount), from_asset, to_asset, rate)
+        )
+        conn.commit()
+        conn.close()
+        return True
+
+    def get_master_wallet(self, network: str) -> Optional[dict]:
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT address, encrypted_private_key FROM master_wallets WHERE network = ?",
+            (network,)
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if row:
+            return {"address": row[0], "encrypted_private_key": row[1]}
+        return None
+
+    def save_master_wallet(self, network: str, address: str, encrypted_private_key: str):
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT OR REPLACE INTO master_wallets (network, address, encrypted_private_key) "
+            "VALUES (?, ?, ?)",
+            (network, address, encrypted_private_key)
+        )
+        conn.commit()
+        conn.close()
+
+    def get_all_master_wallets(self) -> list:
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute("SELECT network, address FROM master_wallets")
+        rows = cursor.fetchall()
+        conn.close()
+        return [{"network": row[0], "address": row[1]} for row in rows]
 
 
 class CryptoUtils:
@@ -434,7 +979,7 @@ class BalanceChecker:
         token_address: str = None
     ) -> dict:
         network_info = NETWORKS[network]
-        w3 = Web3(Web3.HTTPProvider(network_info["rpc"]))
+        w3 = get_web3_with_retry(network)
 
         if token_address:
             contract = w3.eth.contract(
@@ -490,9 +1035,12 @@ class BalanceChecker:
     @staticmethod
     async def get_tron_balance(address: str) -> dict:
         import aiohttp
+        headers = {}
+        if TRONGRID_API_KEY:
+            headers["TRON-PRO-API-KEY"] = TRONGRID_API_KEY
         async with aiohttp.ClientSession() as session:
             url = f"{NETWORKS['TRON']['rpc']}/v1/accounts/{address}"
-            async with session.get(url) as resp:
+            async with session.get(url, headers=headers) as resp:
                 data = await resp.json()
                 if "data" in data and len(data["data"]) > 0:
                     balance = data["data"][0].get("balance", 0)
@@ -561,9 +1109,12 @@ class BalanceChecker:
     async def get_tron_token_balance(address: str, token_address: str) -> dict:
         import aiohttp
         try:
+            headers = {}
+            if TRONGRID_API_KEY:
+                headers["TRON-PRO-API-KEY"] = TRONGRID_API_KEY
             async with aiohttp.ClientSession() as session:
                 url = f"{NETWORKS['TRON']['rpc']}/v1/accounts/{address}"
-                async with session.get(url) as resp:
+                async with session.get(url, headers=headers) as resp:
                     data = await resp.json()
                     if "data" in data and len(data["data"]) > 0:
                         trc20 = data["data"][0].get("trc20", [])
@@ -648,6 +1199,28 @@ class BalanceChecker:
 
 class WithdrawalHandler:
     @staticmethod
+    async def check_gas_balance(network: str, address: str, token_address: str = None) -> dict:
+        network_info = NETWORKS[network]
+        w3 = get_web3_with_retry(network)
+        try:
+            native_balance = w3.eth.get_balance(address)
+            gas_price = w3.eth.gas_price
+            estimated_gas = 100000 if token_address else 21000
+            estimated_fee = gas_price * estimated_gas
+            fee_in_native = Web3.from_wei(estimated_fee, "ether")
+            balance_in_native = Web3.from_wei(native_balance, "ether")
+            has_enough = native_balance >= estimated_fee
+            return {
+                "has_enough": has_enough,
+                "native_balance": str(balance_in_native),
+                "estimated_fee": str(fee_in_native),
+                "symbol": network_info["symbol"]
+            }
+        except Exception as e:
+            logger.error(f"Gas check error: {e}")
+            return {"has_enough": True, "error": str(e)}
+
+    @staticmethod
     async def withdraw_evm(
         network: str,
         private_key: str,
@@ -656,10 +1229,13 @@ class WithdrawalHandler:
         token_address: str = None
     ) -> dict:
         network_info = NETWORKS[network]
-        w3 = Web3(Web3.HTTPProvider(network_info["rpc"]))
+        w3 = get_web3_with_retry(network)
         account = Account.from_key(private_key)
 
         try:
+            gas_price = w3.eth.gas_price
+            native_balance = w3.eth.get_balance(account.address)
+
             if token_address:
                 contract = w3.eth.contract(
                     address=Web3.to_checksum_address(token_address),
@@ -668,24 +1244,64 @@ class WithdrawalHandler:
                 decimals = contract.functions.decimals().call()
                 amount_wei = int(Decimal(amount) * Decimal(10 ** decimals))
 
-                tx = contract.functions.transfer(
+                tx_data = contract.functions.transfer(
                     Web3.to_checksum_address(to_address),
                     amount_wei
-                ).build_transaction({
+                )
+                try:
+                    estimated_gas = tx_data.estimate_gas({"from": account.address})
+                    estimated_gas = int(estimated_gas * 1.2)
+                except Exception:
+                    estimated_gas = 100000
+
+                estimated_fee = gas_price * estimated_gas
+                if native_balance < estimated_fee:
+                    fee_needed = Web3.from_wei(estimated_fee, "ether")
+                    balance_have = Web3.from_wei(native_balance, "ether")
+                    gas_price_gwei = Web3.from_wei(gas_price, "gwei")
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Insufficient {network_info['symbol']} for gas fees.\n\n"
+                            f"Your balance: {float(balance_have):.6f} {network_info['symbol']}\n"
+                            f"Required fee: {float(fee_needed):.6f} {network_info['symbol']}\n"
+                            f"Gas price: {float(gas_price_gwei):.2f} Gwei\n"
+                            f"Gas limit: {estimated_gas}\n\n"
+                            f"Please deposit more {network_info['symbol']} to cover gas."
+                        )
+                    }
+
+                tx = tx_data.build_transaction({
                     "from": account.address,
                     "nonce": w3.eth.get_transaction_count(account.address),
-                    "gas": 100000,
-                    "gasPrice": w3.eth.gas_price,
+                    "gas": estimated_gas,
+                    "gasPrice": gas_price,
                     "chainId": network_info["chain_id"]
                 })
             else:
                 amount_wei = Web3.to_wei(amount, "ether")
+                estimated_gas = 21000
+                estimated_fee = gas_price * estimated_gas
+                total_needed = amount_wei + estimated_fee
+
+                if native_balance < total_needed:
+                    total_in_native = Web3.from_wei(total_needed, "ether")
+                    balance_have = Web3.from_wei(native_balance, "ether")
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Insufficient balance. "
+                            f"Need ~{total_in_native:.6f} {network_info['symbol']} "
+                            f"(amount + gas), have {balance_have:.6f} {network_info['symbol']}"
+                        )
+                    }
+
                 tx = {
                     "to": Web3.to_checksum_address(to_address),
                     "value": amount_wei,
                     "nonce": w3.eth.get_transaction_count(account.address),
-                    "gas": 21000,
-                    "gasPrice": w3.eth.gas_price,
+                    "gas": estimated_gas,
+                    "gasPrice": gas_price,
                     "chainId": network_info["chain_id"]
                 }
 
@@ -718,6 +1334,40 @@ class WithdrawalHandler:
             keypair = Keypair.from_bytes(base64.b64decode(private_key))
             to_pubkey = Pubkey.from_string(to_address)
             lamports = int(Decimal(amount) * Decimal(10 ** 9))
+            
+            # Check balance before attempting withdrawal
+            async with aiohttp.ClientSession() as session:
+                balance_payload = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "getBalance",
+                    "params": [str(keypair.pubkey())]
+                }
+                async with session.post(
+                    NETWORKS["SOLANA"]["rpc"],
+                    json=balance_payload
+                ) as resp:
+                    balance_data = await resp.json()
+                    current_balance = balance_data.get("result", {}).get("value", 0)
+                    
+                # Solana transaction fee is typically ~5000 lamports (0.000005 SOL)
+                estimated_fee_lamports = 5000
+                total_needed = lamports + estimated_fee_lamports
+                
+                if current_balance < total_needed:
+                    balance_sol = Decimal(current_balance) / Decimal(10 ** 9)
+                    needed_sol = Decimal(total_needed) / Decimal(10 ** 9)
+                    fee_sol = Decimal(estimated_fee_lamports) / Decimal(10 ** 9)
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Insufficient SOL for transaction.\n\n"
+                            f"Your balance: {float(balance_sol):.6f} SOL\n"
+                            f"Required: {float(needed_sol):.6f} SOL\n"
+                            f"(Amount: {amount} SOL + Fee: ~{float(fee_sol):.6f} SOL)\n\n"
+                            f"Please deposit more SOL to cover the transaction."
+                        )
+                    }
 
             async with aiohttp.ClientSession() as session:
                 payload = {
@@ -773,6 +1423,174 @@ class WithdrawalHandler:
             return {"success": False, "error": str(e)}
 
     @staticmethod
+    async def withdraw_solana_token(
+        private_key: str,
+        to_address: str,
+        amount: str,
+        token_mint: str,
+        decimals: int = 6
+    ) -> dict:
+        """Withdraw SPL tokens (USDT/USDC) on Solana."""
+        try:
+            from solders.keypair import Keypair
+            from solders.pubkey import Pubkey
+            from solders.transaction import Transaction
+            from solders.message import Message
+            from solders.hash import Hash
+            from solders.instruction import Instruction, AccountMeta
+            import aiohttp
+            import struct
+
+            keypair = Keypair.from_bytes(base64.b64decode(private_key))
+            to_pubkey = Pubkey.from_string(to_address)
+            mint_pubkey = Pubkey.from_string(token_mint)
+            
+            # SPL Token Program ID
+            TOKEN_PROGRAM_ID = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+            ASSOCIATED_TOKEN_PROGRAM_ID = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+            
+            # Calculate token amount with decimals
+            token_amount = int(Decimal(amount) * Decimal(10 ** decimals))
+            
+            async with aiohttp.ClientSession() as session:
+                # Check SOL balance for gas fees
+                balance_payload = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "getBalance",
+                    "params": [str(keypair.pubkey())]
+                }
+                async with session.post(
+                    NETWORKS["SOLANA"]["rpc"],
+                    json=balance_payload
+                ) as resp:
+                    balance_data = await resp.json()
+                    sol_balance = balance_data.get("result", {}).get("value", 0)
+                
+                # SPL token transfer needs ~5000 lamports for fee
+                estimated_fee_lamports = 10000  # Slightly higher for token transfers
+                
+                if sol_balance < estimated_fee_lamports:
+                    balance_sol = Decimal(sol_balance) / Decimal(10 ** 9)
+                    fee_sol = Decimal(estimated_fee_lamports) / Decimal(10 ** 9)
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Insufficient SOL for gas fees.\n\n"
+                            f"Your SOL balance: {float(balance_sol):.6f} SOL\n"
+                            f"Required fee: ~{float(fee_sol):.6f} SOL\n\n"
+                            f"Please deposit some SOL to cover the transaction fee."
+                        )
+                    }
+                
+                # Get or derive Associated Token Accounts (ATAs)
+                def get_associated_token_address(owner: Pubkey, mint: Pubkey) -> Pubkey:
+                    seeds = [bytes(owner), bytes(TOKEN_PROGRAM_ID), bytes(mint)]
+                    program_address, _ = Pubkey.find_program_address(seeds, ASSOCIATED_TOKEN_PROGRAM_ID)
+                    return program_address
+                
+                from_ata = get_associated_token_address(keypair.pubkey(), mint_pubkey)
+                to_ata = get_associated_token_address(to_pubkey, mint_pubkey)
+                
+                # Check if destination ATA exists
+                ata_check_payload = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "getAccountInfo",
+                    "params": [str(to_ata), {"encoding": "base64"}]
+                }
+                async with session.post(
+                    NETWORKS["SOLANA"]["rpc"],
+                    json=ata_check_payload
+                ) as resp:
+                    ata_data = await resp.json()
+                    to_ata_exists = ata_data.get("result", {}).get("value") is not None
+                
+                # Get latest blockhash
+                blockhash_payload = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "getLatestBlockhash",
+                    "params": []
+                }
+                async with session.post(
+                    NETWORKS["SOLANA"]["rpc"],
+                    json=blockhash_payload
+                ) as resp:
+                    data = await resp.json()
+                    blockhash = Hash.from_string(data["result"]["value"]["blockhash"])
+                
+                # Build instructions list
+                instructions = []
+                
+                # If destination ATA doesn't exist, create it first
+                if not to_ata_exists:
+                    SYSTEM_PROGRAM_ID = Pubkey.from_string("11111111111111111111111111111111")
+                    SYSVAR_RENT_ID = Pubkey.from_string("SysvarRent111111111111111111111111111111111")
+                    
+                    create_ata_ix = Instruction(
+                        program_id=ASSOCIATED_TOKEN_PROGRAM_ID,
+                        accounts=[
+                            AccountMeta(pubkey=keypair.pubkey(), is_signer=True, is_writable=True),
+                            AccountMeta(pubkey=to_ata, is_signer=False, is_writable=True),
+                            AccountMeta(pubkey=to_pubkey, is_signer=False, is_writable=False),
+                            AccountMeta(pubkey=mint_pubkey, is_signer=False, is_writable=False),
+                            AccountMeta(pubkey=SYSTEM_PROGRAM_ID, is_signer=False, is_writable=False),
+                            AccountMeta(pubkey=TOKEN_PROGRAM_ID, is_signer=False, is_writable=False),
+                        ],
+                        data=bytes()
+                    )
+                    instructions.append(create_ata_ix)
+                
+                # Build SPL Token transfer instruction
+                # Instruction data: [3] (transfer instruction) + [amount as u64 little-endian]
+                transfer_data = bytes([3]) + struct.pack('<Q', token_amount)
+                
+                transfer_ix = Instruction(
+                    program_id=TOKEN_PROGRAM_ID,
+                    accounts=[
+                        AccountMeta(pubkey=from_ata, is_signer=False, is_writable=True),
+                        AccountMeta(pubkey=to_ata, is_signer=False, is_writable=True),
+                        AccountMeta(pubkey=keypair.pubkey(), is_signer=True, is_writable=False),
+                    ],
+                    data=transfer_data
+                )
+                instructions.append(transfer_ix)
+                
+                msg = Message.new_with_blockhash(instructions, keypair.pubkey(), blockhash)
+                tx = Transaction.new_unsigned(msg)
+                tx.sign([keypair], blockhash)
+                
+                tx_bytes = bytes(tx)
+                tx_base64 = base64.b64encode(tx_bytes).decode()
+                
+                # Send transaction
+                send_payload = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "sendTransaction",
+                    "params": [tx_base64, {"encoding": "base64"}]
+                }
+                async with session.post(
+                    NETWORKS["SOLANA"]["rpc"],
+                    json=send_payload
+                ) as resp:
+                    data = await resp.json()
+                    if "result" in data:
+                        return {
+                            "success": True,
+                            "tx_hash": data["result"],
+                            "explorer_url": f"{NETWORKS['SOLANA']['explorer']}/tx/{data['result']}"
+                        }
+                    error_msg = data.get("error", {})
+                    if isinstance(error_msg, dict):
+                        error_msg = error_msg.get("message", str(error_msg))
+                    return {"success": False, "error": str(error_msg)}
+        except Exception as e:
+            logger.error(f"Solana token withdrawal error: {e}")
+            return {"success": False, "error": str(e)}
+
+    @staticmethod
     async def withdraw_tron(
         private_key: str,
         to_address: str,
@@ -781,12 +1599,40 @@ class WithdrawalHandler:
         try:
             from tronpy import Tron
             from tronpy.keys import PrivateKey
+            from tronpy.providers import HTTPProvider
 
-            client = Tron()
+            if TRONGRID_API_KEY:
+                provider = HTTPProvider(NETWORKS['TRON']['rpc'], api_key=TRONGRID_API_KEY)
+                client = Tron(provider=provider)
+            else:
+                client = Tron()
             priv_key = PrivateKey(bytes.fromhex(private_key))
             from_address = priv_key.public_key.to_base58check_address()
 
             amount_sun = int(Decimal(amount) * Decimal(10 ** 6))
+            
+            # Check balance before attempting withdrawal
+            # Tron bandwidth fee is typically ~0.1 TRX for simple transfers
+            estimated_fee_sun = 100000  # 0.1 TRX in sun
+            total_needed = amount_sun + estimated_fee_sun
+            
+            current_balance = client.get_account_balance(from_address)
+            current_balance_sun = int(Decimal(str(current_balance)) * Decimal(10 ** 6))
+            
+            if current_balance_sun < total_needed:
+                balance_trx = Decimal(current_balance_sun) / Decimal(10 ** 6)
+                needed_trx = Decimal(total_needed) / Decimal(10 ** 6)
+                fee_trx = Decimal(estimated_fee_sun) / Decimal(10 ** 6)
+                return {
+                    "success": False,
+                    "error": (
+                        f"Insufficient TRX for transaction.\n\n"
+                        f"Your balance: {float(balance_trx):.6f} TRX\n"
+                        f"Required: {float(needed_trx):.6f} TRX\n"
+                        f"(Amount: {amount} TRX + Fee: ~{float(fee_trx):.6f} TRX)\n\n"
+                        f"Please deposit more TRX to cover the transaction."
+                    )
+                }
 
             txn = (
                 client.trx.transfer(from_address, to_address, amount_sun)
@@ -807,6 +1653,70 @@ class WithdrawalHandler:
             return {"success": False, "error": result}
         except Exception as e:
             logger.error(f"Tron withdrawal error: {e}")
+            return {"success": False, "error": str(e)}
+
+    @staticmethod
+    async def withdraw_tron_token(
+        private_key: str,
+        to_address: str,
+        amount: str,
+        token_address: str,
+        decimals: int = 6
+    ) -> dict:
+        try:
+            from tronpy import Tron
+            from tronpy.keys import PrivateKey
+            from tronpy.providers import HTTPProvider
+
+            if TRONGRID_API_KEY:
+                provider = HTTPProvider(NETWORKS['TRON']['rpc'], api_key=TRONGRID_API_KEY)
+                client = Tron(provider=provider)
+            else:
+                client = Tron()
+            priv_key = PrivateKey(bytes.fromhex(private_key))
+            from_address = priv_key.public_key.to_base58check_address()
+
+            amount_smallest = int(Decimal(amount) * Decimal(10 ** decimals))
+            
+            current_trx_balance = client.get_account_balance(from_address)
+            current_trx_sun = int(Decimal(str(current_trx_balance)) * Decimal(10 ** 6))
+            estimated_fee_sun = 15_000_000
+            
+            if current_trx_sun < estimated_fee_sun:
+                fee_trx = Decimal(estimated_fee_sun) / Decimal(10 ** 6)
+                balance_trx = Decimal(current_trx_sun) / Decimal(10 ** 6)
+                return {
+                    "success": False,
+                    "error": (
+                        f"Insufficient TRX for gas fees.\n\n"
+                        f"Your TRX balance: {float(balance_trx):.6f} TRX\n"
+                        f"Required for gas: ~{float(fee_trx):.6f} TRX\n\n"
+                        f"Please deposit more TRX to cover the transaction fee."
+                    )
+                }
+
+            contract = client.get_contract(token_address)
+            txn = (
+                contract.functions.transfer(to_address, amount_smallest)
+                .with_owner(from_address)
+                .fee_limit(15_000_000)
+                .build()
+                .sign(priv_key)
+            )
+            result = txn.broadcast()
+
+            if result.get("result"):
+                return {
+                    "success": True,
+                    "tx_hash": result["txid"],
+                    "explorer_url": (
+                        f"{NETWORKS['TRON']['explorer']}"
+                        f"/#/transaction/{result['txid']}"
+                    )
+                }
+            return {"success": False, "error": str(result)}
+        except Exception as e:
+            logger.error(f"Tron token withdrawal error: {e}")
             return {"success": False, "error": str(e)}
 
     @staticmethod
@@ -834,15 +1744,18 @@ class WithdrawalHandler:
             return await WithdrawalHandler.withdraw_tron(
                 private_key, to_address, amount
             )
+        elif network_info["type"] == "ltc":
+            return {"success": False, "error": "LTC withdrawals are not yet supported. Please contact support."}
+        
+        return {"success": False, "error": f"Unsupported network type: {network_info['type']}"}
 
 
 db = WalletDatabase()
 
 
 def is_authorized(user_id: int) -> bool:
-    if ALLOWED_USER_ID == 0:
-        return True
-    return user_id == ALLOWED_USER_ID
+    """Check if user is authorized to use the bot."""
+    return user_id in USER_ACCESS
 
 
 async def check_callback_auth(update: Update) -> bool:
@@ -858,9 +1771,24 @@ async def check_callback_auth(update: Update) -> bool:
 
 
 def get_friendly_error(error) -> str:
-    error_str = str(error).lower() if error else ""
+    error_str = str(error) if error else ""
+    error_str_lower = error_str.lower()
 
-    if "insufficient funds" in error_str or "balance 0" in error_str:
+    # If the error already contains detailed balance/fee info, return it as-is
+    if "your balance:" in error_str_lower and "required" in error_str_lower:
+        return error_str
+    if "have" in error_str_lower and ("need" in error_str_lower or "required" in error_str_lower):
+        return error_str
+
+    if "insufficient funds" in error_str_lower or "balance 0" in error_str_lower:
+        if "gas" in error_str_lower:
+            return (
+                "Insufficient native token for gas fees!\n\n"
+                "For token withdrawals (USDT, USDC), you need the native "
+                "coin (BNB on BSC, ETH on Ethereum, MATIC on Polygon) to pay "
+                "for network fees.\n\n"
+                "Please deposit some native tokens first."
+            )
         return (
             "Insufficient balance! Your wallet doesn't have enough funds "
             "to cover the transaction and gas fees.\n\n"
@@ -909,33 +1837,19 @@ def get_friendly_error(error) -> str:
 def get_main_menu_keyboard():
     keyboard = [
         [
-            InlineKeyboardButton(
-                "\U0001F4B0 My Wallets", callback_data="menu_wallets"
-            ),
-            InlineKeyboardButton(
-                "\U0001F4E5 Deposit", callback_data="menu_deposit"
-            )
+            InlineKeyboardButton("Wallets", callback_data="menu_wallets"),
+            InlineKeyboardButton("Deposit", callback_data="menu_deposit")
         ],
         [
-            InlineKeyboardButton(
-                "\U0001F4CA Balances", callback_data="menu_balance"
-            ),
-            InlineKeyboardButton(
-                "\U0001F4B5 Tokens", callback_data="menu_tokens"
-            )
+            InlineKeyboardButton("Withdraw", callback_data="menu_withdraw"),
+            InlineKeyboardButton("Balances", callback_data="menu_balance")
         ],
         [
-            InlineKeyboardButton(
-                "\U0001F4E4 Withdraw", callback_data="menu_withdraw"
-            ),
-            InlineKeyboardButton(
-                "\u2795 Generate", callback_data="menu_generate"
-            )
+            InlineKeyboardButton("Convert", callback_data="menu_convert"),
+            InlineKeyboardButton("New Wallet", callback_data="menu_generate")
         ],
         [
-            InlineKeyboardButton(
-                "\u2753 Help", callback_data="menu_help"
-            )
+            InlineKeyboardButton("Help", callback_data="menu_help")
         ]
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -983,36 +1897,50 @@ def get_token_network_keyboard(token: str):
 def get_network_keyboard(action: str, include_tokens: bool = True):
     keyboard = []
     row = []
-    for i, (key, info) in enumerate(NETWORKS.items()):
-        btn = InlineKeyboardButton(
-            f"{info['icon']} {info['name']}",
-            callback_data=f"{action}_{key}"
-        )
+
+    for token_key, token_info in TOKENS.items():
+        for network_key in token_info.get("networks", {}).keys():
+            network_short = network_key
+            if network_key == "TRON":
+                network_short = "TRX"
+            elif network_key == "SOLANA":
+                network_short = "SOL"
+
+            btn_text = f"{token_info['icon']} {token_key}[{network_short}]"
+            callback = f"{action}_combo_{token_key}_{network_key}"
+
+            btn = InlineKeyboardButton(btn_text, callback_data=callback)
+            row.append(btn)
+            if len(row) == 2:
+                keyboard.append(row)
+                row = []
+
+    if row:
+        keyboard.append(row)
+
+    keyboard.append([
+        InlineKeyboardButton("\U0001F3E0 Main Menu", callback_data="main_menu")
+    ])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def get_generate_network_keyboard():
+    """Keyboard for generate wallet - shows only networks (not token/network combos)."""
+    keyboard = []
+    row = []
+
+    for network_key, network_info in NETWORKS.items():
+        btn_text = f"{network_info['icon']} {network_info['name']}"
+        callback = f"gen_{network_key}"
+
+        btn = InlineKeyboardButton(btn_text, callback_data=callback)
         row.append(btn)
         if len(row) == 2:
             keyboard.append(row)
             row = []
+
     if row:
         keyboard.append(row)
-
-    if include_tokens:
-        keyboard.append([InlineKeyboardButton(
-            "\U0001F4B5 ━━━ TOKENS ━━━ \U0001F4B5",
-            callback_data="noop"
-        )])
-
-        token_row = []
-        for token_key, token_info in TOKENS.items():
-            btn = InlineKeyboardButton(
-                f"{token_info['icon']} {token_info['symbol']}",
-                callback_data=f"{action}_token_{token_key}"
-            )
-            token_row.append(btn)
-            if len(token_row) == 2:
-                keyboard.append(token_row)
-                token_row = []
-        if token_row:
-            keyboard.append(token_row)
 
     keyboard.append([
         InlineKeyboardButton("\U0001F3E0 Main Menu", callback_data="main_menu")
@@ -1061,60 +1989,61 @@ def format_address(address: str) -> str:
     return address
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if not is_authorized(user_id):
-        await update.message.reply_text(
-            "\U0001F6AB *You are not authorised to use the bot!*",
-            parse_mode="Markdown"
-        )
-        return
-
-    user_name = update.effective_user.first_name or "User"
+def build_main_menu_text(user_id: int) -> str:
+    """Build main menu text with wallet count and balance.
+    
+    Uses internal ledger balance for fast response (no RPC calls).
+    """
     wallets = db.get_all_wallets(user_id)
     wallet_count = len(wallets) if wallets else 0
 
     total_usdt_value = Decimal("0")
-    for wallet in (wallets or []):
-        network = wallet["network"]
-        address = wallet["address"]
-        for token_key, token_info in TOKENS.items():
-            if network in token_info.get("networks", {}):
-                net_info = token_info["networks"][network]
-                if net_info.get("native"):
-                    continue
-                if token_key in ["USDT", "USDC"]:
-                    try:
-                        result = await BalanceChecker.get_token_balance(
-                            token_key, network, address
-                        )
-                        if result and "balance" in result and not result.get("error"):
-                            bal_str = result["balance"]
-                            if bal_str and float(bal_str) > 0:
-                                total_usdt_value += Decimal(bal_str)
-                    except Exception:
-                        pass
+    balances = db.get_all_internal_balances(user_id)
+    for asset, balance in (balances or {}).items():
+        if asset in ["USDT", "USDC"]:
+            try:
+                total_usdt_value += Decimal(str(balance))
+            except Exception:
+                pass
 
-    divider = "\u2501" * 24
-    welcome_text = (
-        f"\U0001F3E6 *VM CRYPTO BOT*\n"
-        f"{divider}\n\n"
-        f"\U0001F44B Welcome back, *{user_name}*!\n\n"
-        f"\U0001F4CA *Portfolio Overview*\n"
-        f"    \U0001F4B0 Wallets: *{wallet_count}*\n"
-        f"    \U0001F4B5 Est. Value: *{total_usdt_value:.2f} USDT*\n\n"
-        f"\U0001F6E1 *Security Status*\n"
-        f"    \U0001F7E2 Live Monitoring: Active\n"
-        f"    \U0001F512 Encryption: AES-256\n\n"
-        f"{divider}\n"
-        f"\U0001F447 *Choose an option below:*"
+    menu_text = (
+        f"\U0001F4BC *Your Portfolio*\n\n"
+        f"Wallets: `{wallet_count}`\n"
+        f"Balance: `${total_usdt_value:.2f} USD`\n\n"
+        "_Select an option below to get started_"
     )
+    return menu_text
 
-    await update.message.reply_text(
-        welcome_text,
-        parse_mode="Markdown",
-        reply_markup=get_main_menu_keyboard()
-    )
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    user_name = update.effective_user.first_name or "User"
+    logger.info(f"User {user_name} ({user_id}) started bot")
+    
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*Access Denied*\nYou are not authorized to use this bot.",
+            parse_mode="Markdown"
+        )
+        return
+
+    menu_text = build_main_menu_text(user_id)
+    
+    banner_path = get_banner_path("welcome")
+    if os.path.exists(banner_path):
+        with open(banner_path, "rb") as photo:
+            await update.message.reply_photo(
+                photo=photo,
+                caption=menu_text,
+                parse_mode="Markdown",
+                reply_markup=get_main_menu_keyboard()
+            )
+    else:
+        await update.message.reply_text(
+            menu_text,
+            parse_mode="Markdown",
+            reply_markup=get_main_menu_keyboard()
+        )
 
 
 async def send_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1127,19 +2056,20 @@ async def send_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     args = context.args
-    if not args or len(args) < 2:
+    if not args:
         usage_text = (
             "\U0001F4E4 *Send Command Usage*\n"
             "\u2501" * 24 + "\n\n"
-            "\U0001F4DD *Format:* `/send <token> <network>`\n\n"
+            "\U0001F4DD *Format:* `/send <token> [network]`\n\n"
             "\U0001F4A1 *Examples:*\n"
             "    `/send USDT BSC`\n"
             "    `/send USDC ETH`\n"
-            "    `/send ETH ETH`\n"
-            "    `/send BNB BSC`\n"
-            "    `/send SOL SOLANA`\n"
-            "    `/send TRX TRON`\n"
-            "    `/send LTC LTC`\n\n"
+            "    `/send ETH`\n"
+            "    `/send BNB`\n"
+            "    `/send SOL`\n"
+            "    `/send TRX`\n"
+            "    `/send LTC`\n\n"
+            "_Network is auto-detected for single-network tokens_\n\n"
             "\U0001F4B5 *Available Tokens:*\n"
             "    ETH, BNB, MATIC, SOL, TRX, LTC, USDT, USDC\n\n"
             "\U0001F310 *Available Networks:*\n"
@@ -1148,32 +2078,27 @@ async def send_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(usage_text, parse_mode="Markdown")
         return
 
-    token = args[0].upper()
-    network = args[1].upper()
+    token = detect_token_from_text(args[0])
+    if not token:
+        token = args[0].upper()
 
-    token_aliases = {
-        "ETHEREUM": "ETH",
-        "BITCOIN": "BTC",
-        "LITECOIN": "LTC",
-        "SOLANA": "SOL",
-        "TRON": "TRX",
-        "POLYGON": "MATIC",
-        "BNB": "BNB",
-        "BINANCE": "BNB",
-    }
-    network_aliases = {
-        "ETHEREUM": "ETH",
-        "BINANCE": "BSC",
-        "BNB": "BSC",
-        "BNBCHAIN": "BSC",
-        "POLY": "POLYGON",
-        "SOL": "SOLANA",
-        "TRX": "TRON",
-        "LITECOIN": "LTC",
-    }
-
-    token = token_aliases.get(token, token)
-    network = network_aliases.get(network, network)
+    if len(args) >= 2:
+        network = detect_network_from_text(args[1])
+        if not network:
+            network = args[1].upper()
+    else:
+        available = get_available_networks_for_token(token)
+        if len(available) == 1:
+            network = available[0]
+        else:
+            networks_str = ", ".join(available) if available else "N/A"
+            await update.message.reply_text(
+                f"\U0001F4E4 *Send {token}*\n\n"
+                f"Multiple networks available: `{networks_str}`\n\n"
+                f"Please specify: `/send {token} <network>`",
+                parse_mode="Markdown"
+            )
+            return
 
     if network not in NETWORKS:
         await update.message.reply_text(
@@ -1223,12 +2148,20 @@ async def send_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     token_icon = token_info.get("icon", "\U0001F4B0")
     network_icon = network_info.get("icon", "\U0001F310")
 
+    is_native = token_info.get("native", False)
+    if is_native:
+        balance_info = await BalanceChecker.get_balance(network, address)
+    else:
+        balance_info = await BalanceChecker.get_token_balance(token, network, address)
+    balance_str = balance_info.get("balance", "0")
+
     divider = "\u2501" * 24
     response_text = (
         f"\U0001F4E4 *Deposit Address*\n"
         f"{divider}\n\n"
         f"{token_icon} *Token:* {token}\n"
-        f"{network_icon} *Network:* {network_info['name']}\n\n"
+        f"{network_icon} *Network:* {network_info['name']}\n"
+        f"\U0001F4B0 *Balance:* {balance_str} {token}\n\n"
         f"\U0001F4CB *Address:*\n"
         f"`{address}`\n\n"
         f"\u26A0\uFE0F *Important:* Only send {token} on {network_info['name']} network!"
@@ -1236,37 +2169,1009 @@ async def send_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [
         [InlineKeyboardButton(
-            "\U0001F50D View on Explorer",
+            "Refresh Balance",
+            callback_data=f"refresh_send_{token}_{network}"
+        )],
+        [InlineKeyboardButton(
+            "View on Explorer",
             url=f"{network_info['explorer']}/address/{address}"
         )],
-        [InlineKeyboardButton("\U0001F3E0 Main Menu", callback_data="main_menu")]
+        [InlineKeyboardButton("Main Menu", callback_data="main_menu")]
     ]
 
+    banner_path = get_banner_path("deposit")
+    if os.path.exists(banner_path):
+        with open(banner_path, "rb") as photo:
+            await update.message.reply_photo(
+                photo=photo,
+                caption=response_text,
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+    else:
+        await update.message.reply_text(
+            response_text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+
+async def send_photo_with_banner(message, banner_name, text, reply_markup=None):
+    banner_path = get_banner_path(banner_name)
+    if os.path.exists(banner_path):
+        with open(banner_path, "rb") as photo:
+            await message.reply_photo(
+                photo=photo,
+                caption=text,
+                parse_mode="Markdown",
+                reply_markup=reply_markup
+            )
+    else:
+        await message.reply_text(
+            text,
+            parse_mode="Markdown",
+            reply_markup=reply_markup
+        )
+
+
+async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    chat_id = update.message.chat_id
+    network_names = [f"{info['name']} ({key})" for key, info in NETWORKS.items()]
+    networks_str = ", ".join(network_names)
+
+    text = (
+        "\U0001F4B0 *Check Balance*\n\n"
+        "Which network would you like to check?\n\n"
+        f"_Available networks: {networks_str}_\n\n"
+        "Type 'all' for all balances, or a network name (e.g., 'Ethereum', 'BSC')"
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("balance"), "rb"),
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["balance_msg_id"] = msg.message_id
+
+    return BALANCE_NETWORK
+
+
+async def wallets_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    wallets = db.get_all_wallets(user_id)
+
+    if not wallets:
+        text = "*Wallets*\n\nNo wallets found.\nCreate your first wallet."
+        keyboard = [
+            [InlineKeyboardButton("Create Wallet", callback_data="menu_generate")],
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
+        ]
+        await send_photo_with_banner(
+            update.message, "wallets", text, InlineKeyboardMarkup(keyboard)
+        )
+        return
+
+    text = f"*Wallets* ({len(wallets)})"
+    keyboard = []
+
+    for wallet in wallets:
+        network = wallet["network"]
+        info = NETWORKS[network]
+        keyboard.append([
+            InlineKeyboardButton(info['name'], callback_data=f"wallet_{network}")
+        ])
+
+    keyboard.append([InlineKeyboardButton("Add Wallet", callback_data="menu_generate")])
+    keyboard.append([InlineKeyboardButton("Home", callback_data="main_menu")])
+
+    await send_photo_with_banner(
+        update.message, "wallets", text, InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def deposit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    chat_id = update.message.chat_id
+
+    text = (
+        "\U0001F4E5 *Deposit*\n\n"
+        "Which token would you like to deposit?\n\n"
+        "Type the token name (e.g., `USDT`, `ETH`, `SOL`)\n\n"
+        "_Tap the button below to see all supported tokens_"
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("\U0001F4CB View Supported Tokens", callback_data="show_tokens_list_deposit")],
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("deposit"), "rb"),
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["deposit_msg_id"] = msg.message_id
+
+    return DEPOSIT_TOKEN
+
+
+async def withdraw_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    chat_id = update.message.chat_id
+    
+    if context.args and len(context.args) >= 1:
+        address = context.args[0].strip()
+        detected = detect_network_from_address(address)
+        
+        if detected is None:
+            text = (
+                "\U0001F4E4 *Withdraw*\n\n"
+                "\u274c Invalid address format.\n\n"
+                "Please provide a valid wallet address.\n\n"
+                "_Supported: EVM (0x...), Tron (T...), Solana, Litecoin_"
+            )
+            keyboard = [[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]]
+            await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=open(get_banner_path("withdraw"), "rb"),
+                caption=text,
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+            return ConversationHandler.END
+        
+        context.user_data["withdraw_address"] = address
+        
+        if isinstance(detected, list):
+            context.user_data["withdraw_possible_networks"] = detected
+            networks_str = " / ".join(detected)
+            text = (
+                "\U0001F4E4 *Quick Withdraw*\n\n"
+                f"\U0001F4CD Address: `{address[:8]}...{address[-6:]}`\n\n"
+                f"This is an EVM address. Which network?\n\n"
+                f"Type: `{networks_str}`"
+            )
+            keyboard = [[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]]
+            msg = await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=open(get_banner_path("withdraw"), "rb"),
+                caption=text,
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+            context.user_data["withdraw_msg_id"] = msg.message_id
+            return WITHDRAW_QUICK_NETWORK
+        else:
+            context.user_data["withdraw_network"] = detected
+            balances = db.get_all_internal_balances(user_id)
+            usdt_balance = balances.get("USDT", Decimal("0"))
+            usdc_balance = balances.get("USDC", Decimal("0"))
+            
+            network_info = NETWORKS.get(detected, {})
+            network_name = network_info.get("name", detected)
+            native_token = network_info.get("native_token", detected)
+            native_balance = balances.get(native_token, Decimal("0"))
+            
+            if usdt_balance > 0:
+                context.user_data["withdraw_token"] = "USDT"
+                token_info = TOKENS.get("USDT", {})
+                context.user_data["withdraw_contract"] = token_info.get("networks", {}).get(detected, {}).get("address")
+                text = (
+                    "\U0001F4E4 *Quick Withdraw USDT*\n\n"
+                    f"\U0001F4CD To: `{address[:8]}...{address[-6:]}`\n"
+                    f"\U0001F310 Network: *{network_name}*\n"
+                    f"\U0001F4B0 Balance: `{usdt_balance:.4f} USDT`\n\n"
+                    "Enter the amount to withdraw:"
+                )
+            elif usdc_balance > 0:
+                context.user_data["withdraw_token"] = "USDC"
+                token_info = TOKENS.get("USDC", {})
+                context.user_data["withdraw_contract"] = token_info.get("networks", {}).get(detected, {}).get("address")
+                text = (
+                    "\U0001F4E4 *Quick Withdraw USDC*\n\n"
+                    f"\U0001F4CD To: `{address[:8]}...{address[-6:]}`\n"
+                    f"\U0001F310 Network: *{network_name}*\n"
+                    f"\U0001F4B0 Balance: `{usdc_balance:.4f} USDC`\n\n"
+                    "Enter the amount to withdraw:"
+                )
+            elif native_balance > 0:
+                context.user_data["withdraw_token"] = native_token
+                context.user_data["withdraw_contract"] = None
+                text = (
+                    f"\U0001F4E4 *Quick Withdraw {native_token}*\n\n"
+                    f"\U0001F4CD To: `{address[:8]}...{address[-6:]}`\n"
+                    f"\U0001F310 Network: *{network_name}*\n"
+                    f"\U0001F4B0 Balance: `{native_balance:.6f} {native_token}`\n\n"
+                    "Enter the amount to withdraw:"
+                )
+            else:
+                text = (
+                    "\U0001F4E4 *Quick Withdraw*\n\n"
+                    f"\U0001F4CD To: `{address[:8]}...{address[-6:]}`\n"
+                    f"\U0001F310 Network: *{network_name}*\n\n"
+                    "\u274c No balance available on this network.\n"
+                    "Please deposit funds first."
+                )
+                keyboard = [[InlineKeyboardButton("\U0001F3E0 Home", callback_data="main_menu")]]
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=open(get_banner_path("withdraw"), "rb"),
+                    caption=text,
+                    parse_mode="Markdown",
+                    reply_markup=InlineKeyboardMarkup(keyboard)
+                )
+                return ConversationHandler.END
+            
+            keyboard = [[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]]
+            msg = await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=open(get_banner_path("withdraw"), "rb"),
+                caption=text,
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+            context.user_data["withdraw_msg_id"] = msg.message_id
+            return WITHDRAW_AMOUNT
+
+    text = (
+        "\U0001F4E4 *Withdraw*\n\n"
+        "Which token would you like to withdraw?\n\n"
+        "Type the token name (e.g., `USDT`, `ETH`, `SOL`)\n\n"
+        "_Tip: Use `/withdraw <address>` for quick withdraw_"
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("\U0001F4CB View Supported Tokens", callback_data="show_tokens_list_withdraw")],
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("withdraw"), "rb"),
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["withdraw_msg_id"] = msg.message_id
+
+    return WITHDRAW_TOKEN
+
+
+async def generate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    chat_id = update.message.chat_id
+    network_names = [f"{info['name']} ({key})" for key, info in NETWORKS.items()]
+    networks_str = ", ".join(network_names)
+
+    text = (
+        "\U0001F4B3 *Generate Wallet*\n\n"
+        "Which network would you like to generate a wallet for?\n\n"
+        f"_Available networks: {networks_str}_\n\n"
+        "Just type the network name (e.g., 'Ethereum', 'BSC', 'Solana')"
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("generate"), "rb"),
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["generate_msg_id"] = msg.message_id
+
+    return GENERATE_NETWORK
+
+
+async def convert_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    chat_id = update.message.chat_id
+    balances = db.get_all_internal_balances(user_id)
+    assets_with_balance = [
+        asset for asset in CONVERTIBLE_ASSETS
+        if balances.get(asset, Decimal("0")) > 0
+    ]
+
+    if not assets_with_balance:
+        text = "*Convert*\n\nNo assets to convert.\nDeposit funds first."
+        keyboard = [[InlineKeyboardButton("Home", callback_data="main_menu")]]
+        await send_photo_with_banner(
+            update.message, "convert", text, InlineKeyboardMarkup(keyboard)
+        )
+        return ConversationHandler.END
+
+    balances_str = ", ".join([f"{a} ({balances.get(a, 0):.4f})" for a in assets_with_balance])
+
+    text = (
+        "\U0001F504 *Convert Assets*\n\n"
+        "Which asset would you like to convert FROM?\n\n"
+        f"_Your balances: {balances_str}_\n\n"
+        "Just type the asset name (e.g., 'ETH', 'USDT', 'BNB')"
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("convert"), "rb"),
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["convert_msg_id"] = msg.message_id
+    context.user_data["convert_balances"] = {a: str(balances.get(a, 0)) for a in assets_with_balance}
+
+    return CONVERT_FROM_ASSET
+
+
+async def tokens_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    text = "*Token Balances*\nSelect a token to check:"
+
+    await send_photo_with_banner(
+        update.message, "tokens", text, get_token_keyboard()
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    help_text = (
+        "\U0001F4D6 *VM DEPO BOT 2.0 - Help Center*\n\n"
+        "\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\n\n"
+        "\U0001F3E0 *Navigation*\n"
+        "`/start` or `/menu`\n"
+        "_Open the main menu dashboard_\n\n"
+        "\U0001F4B0 *Balance & Wallets*\n"
+        "`/balance`\n"
+        "_Check your balances across all networks_\n\n"
+        "`/wallets`\n"
+        "_View and manage your wallet addresses_\n\n"
+        "`/tokens`\n"
+        "_View detailed token balances by network_\n\n"
+        "\U0001F4E5 *Deposits*\n"
+        "`/deposit`\n"
+        "_Get deposit address for any token/network_\n\n"
+        "`/send TOKEN NETWORK`\n"
+        "_Quick deposit address (e.g., `/send USDT BSC`)_\n\n"
+        "\U0001F4E4 *Withdrawals*\n"
+        "`/withdraw`\n"
+        "_Withdraw funds to external wallet_\n\n"
+        "\U0001F504 *Convert*\n"
+        "`/convert`\n"
+        "_Convert between supported assets_\n\n"
+        "\U0001F511 *Wallet Generation*\n"
+        "`/generate`\n"
+        "_Generate new wallet for any network_\n\n"
+        "\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\n"
+        "_Securely Made By Venom_"
+    )
+
+    await send_photo_with_banner(
+        update.message, "help", help_text, get_back_button("main_menu")
+    )
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Cancel any active conversation and return to main menu."""
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return ConversationHandler.END
+    
+    context.user_data.clear()
+    
+    if user_id in pending_withdrawals:
+        del pending_withdrawals[user_id]
+    
     await update.message.reply_text(
-        response_text,
+        "\u274c *Cancelled*\n\n"
+        "Current operation has been cancelled.\n"
+        "Use /start to return to the main menu.",
+        parse_mode="Markdown"
+    )
+    return ConversationHandler.END
+
+
+async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Check USDT balance for any external address with auto network detection."""
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+    
+    args = context.args
+    if not args:
+        await update.message.reply_text(
+            "\u26a0\ufe0f *Usage:* `/check <address>`\n\n"
+            "Example:\n"
+            "`/check 0x1234...` - Check EVM address (ETH/BSC/Polygon)\n"
+            "`/check T1234...` - Check Tron address",
+            parse_mode="Markdown"
+        )
+        return
+    
+    address = args[0].strip()
+    detected = detect_network_from_address(address)
+    
+    if not detected:
+        await update.message.reply_text(
+            "\u274c *Invalid Address*\n\n"
+            "Could not detect network from address format.\n"
+            "Supported formats:\n"
+            "\u2022 EVM (0x...)\n"
+            "\u2022 Tron (T...)\n"
+            "\u2022 Solana (base58)",
+            parse_mode="Markdown"
+        )
+        return
+    
+    if isinstance(detected, list):
+        valid = is_valid_address(address, detected[0])
+    else:
+        valid = is_valid_address(address, detected)
+    
+    if not valid:
+        await update.message.reply_text(
+            "\u274c *Invalid Address Format*\n\n"
+            "The address format is not valid for the detected network.\n"
+            "Please check the address and try again.",
+            parse_mode="Markdown"
+        )
+        return
+    
+    loading_msg = await update.message.reply_text(
+        "\u23f3 *Checking USDT Balance...*\n\n"
+        f"Address: `{address[:8]}...{address[-6:]}`",
+        parse_mode="Markdown"
+    )
+    
+    result_lines = [
+        "\U0001F4B0 *USDT Balance Check*\n",
+        f"\U0001F4CD Address: `{address[:8]}...{address[-6:]}`\n"
+    ]
+    
+    try:
+        if isinstance(detected, list):
+            result_lines.append("\n*EVM Networks:*\n")
+            for network in detected:
+                try:
+                    balance_info = await BalanceChecker.get_token_balance("USDT", network, address)
+                    balance = balance_info.get("balance", "0")
+                    network_name = NETWORKS[network]["name"]
+                    result_lines.append(f"\u2022 {network_name}: `{balance}` USDT\n")
+                except Exception as e:
+                    logger.error(f"Error checking {network}: {e}")
+                    result_lines.append(f"\u2022 {network}: Error\n")
+        else:
+            network = detected
+            network_name = NETWORKS.get(network, {}).get("name", network)
+            result_lines.append(f"\n*Network:* {network_name}\n\n")
+            
+            try:
+                balance_info = await BalanceChecker.get_token_balance("USDT", network, address)
+                balance = balance_info.get("balance", "0")
+                result_lines.append(f"\U0001F4B5 *USDT Balance:* `{balance}`")
+            except Exception as e:
+                logger.error(f"Error checking {network}: {e}")
+                result_lines.append(f"\u274c Error checking balance: {str(e)}")
+        
+        await loading_msg.edit_text(
+            "".join(result_lines),
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        logger.error(f"Error in check_command: {e}")
+        await loading_msg.edit_text(
+            f"\u274c *Error*\n\nFailed to check balance: {str(e)}",
+            parse_mode="Markdown"
+        )
+
+
+async def notification_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Toggle deposit notifications on/off."""
+    global notifications_enabled
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+    
+    status = "\u2705 Enabled" if notifications_enabled else "\u274c Disabled"
+    
+    keyboard = []
+    if notifications_enabled:
+        keyboard.append([InlineKeyboardButton("\u23f8 Stop Notifications", callback_data="notif_stop")])
+    else:
+        keyboard.append([InlineKeyboardButton("\u25b6 Resume Notifications", callback_data="notif_resume")])
+    keyboard.append([InlineKeyboardButton("\U0001F519 Back to Menu", callback_data="main_menu")])
+    
+    await update.message.reply_text(
+        "\U0001F514 *Notification Settings*\n\n"
+        f"*Current Status:* {status}\n\n"
+        "Deposit notifications alert you when funds are received in your wallets.",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
 
-async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def toggle_notifications(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle notification toggle buttons."""
+    global notifications_enabled
     if not await check_callback_auth(update):
         return
     query = update.callback_query
     await query.answer()
+    
+    action = query.data.split("_")[1]
+    
+    if action == "stop":
+        notifications_enabled = False
+        status = "\u274c Disabled"
+        keyboard = [[InlineKeyboardButton("\u25b6 Resume Notifications", callback_data="notif_resume")]]
+    else:
+        notifications_enabled = True
+        status = "\u2705 Enabled"
+        keyboard = [[InlineKeyboardButton("\u23f8 Stop Notifications", callback_data="notif_stop")]]
+    
+    keyboard.append([InlineKeyboardButton("\U0001F519 Back to Menu", callback_data="main_menu")])
+    
+    await query.edit_message_text(
+        "\U0001F514 *Notification Settings*\n\n"
+        f"*Current Status:* {status}\n\n"
+        "Deposit notifications alert you when funds are received in your wallets.",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    # Delete the user's command message
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    # Send loading message and store reference to delete later
+    loading_msg = await update.message.chat.send_message(
+        "*Syncing balances...*\nThis may take a moment.",
+        parse_mode="Markdown"
+    )
+
+    wallets = db.get_all_wallets(user_id)
+    if not wallets:
+        await update.message.reply_text(
+            "*No wallets found.*\nGenerate a wallet first.",
+            parse_mode="Markdown"
+        )
+        return
+
+    synced = []
+    
+    # First, aggregate token balances across all networks
+    # Tokens like USDT/USDC share a single ledger entry across networks
+    token_totals = {"USDT": Decimal("0"), "USDC": Decimal("0")}
+    token_details = {"USDT": [], "USDC": []}
+    
+    for wallet in wallets:
+        network = wallet["network"]
+        address = wallet["address"]
+
+        # Sync native balances (these are per-network, so direct update is fine)
+        try:
+            balance_info = await BalanceChecker.get_balance(network, address)
+            if balance_info.get("error"):
+                logger.error(f"Error fetching balance for {network}: {balance_info.get('error')}")
+                continue
+            onchain_balance = Decimal(balance_info.get("balance", "0"))
+            ledger_asset = get_ledger_asset(network)
+            internal_balance = db.get_internal_balance(user_id, ledger_asset)
+            diff = onchain_balance - internal_balance
+
+            if diff != Decimal("0"):
+                # Directly set internal balance to match on-chain balance
+                db.update_internal_balance(user_id, ledger_asset, onchain_balance)
+                db.log_ledger(user_id, ledger_asset, "sync", str(diff), network)
+                if diff > Decimal("0"):
+                    synced.append(f"{ledger_asset}: +{diff:.6f}")
+                else:
+                    synced.append(f"{ledger_asset}: {diff:.6f}")
+
+        except Exception as e:
+            logger.error(f"Error syncing {network}: {e}")
+
+        # Collect token balances across all networks (don't update yet)
+        for token_key in ["USDT", "USDC"]:
+            token_info = TOKENS.get(token_key, {})
+            if network not in token_info.get("networks", {}):
+                continue
+            network_token = token_info["networks"][network]
+            if network_token.get("native"):
+                continue
+
+            try:
+                token_balance_info = await BalanceChecker.get_token_balance(
+                    token_key, network, address
+                )
+                if token_balance_info.get("error"):
+                    continue
+
+                onchain_token = Decimal(token_balance_info.get("balance", "0"))
+                token_totals[token_key] += onchain_token
+                if onchain_token > Decimal("0"):
+                    token_details[token_key].append(f"{network}: {onchain_token:.6f}")
+
+            except Exception as e:
+                logger.error(f"Error fetching {token_key} on {network}: {e}")
+
+    # Now update token balances with the aggregated totals
+    for token_key in ["USDT", "USDC"]:
+        total_onchain = token_totals[token_key]
+        ledger_asset = get_ledger_asset(None, token_key)  # Just returns token_key
+        internal_balance = db.get_internal_balance(user_id, ledger_asset)
+        diff = total_onchain - internal_balance
+
+        if diff != Decimal("0"):
+            db.update_internal_balance(user_id, ledger_asset, total_onchain)
+            db.log_ledger(user_id, ledger_asset, "sync", str(diff), "ALL")
+            if diff > Decimal("0"):
+                synced.append(f"{ledger_asset}: +{diff:.6f}")
+            else:
+                synced.append(f"{ledger_asset}: {diff:.6f}")
+            # Add network breakdown if there are details
+            if token_details[token_key]:
+                synced.append(f"  ({', '.join(token_details[token_key])})")
+
+    if synced:
+        msg = "*Sync Complete!*\n\n*Updated:*\n" + "\n".join(synced)
+    else:
+        msg = "*Sync Complete!*\n\nAll balances already synced."
+
+    # Delete the loading message before sending final result
+    try:
+        await loading_msg.delete()
+    except Exception:
+        pass
+
+    await send_photo_with_banner(
+        update.message, "balance", msg, get_back_button("main_menu")
+    )
+
+
+async def fix_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Scan and fix any errors in the bot's database and state."""
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text(
+            "*You are not authorised to use the bot!*",
+            parse_mode="Markdown"
+        )
+        return
+
+    # Delete the user's command message
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    # Send loading message and store reference to delete later
+    loading_msg = await update.message.chat.send_message(
+        "*Scanning for errors...*\nThis may take a moment.",
+        parse_mode="Markdown"
+    )
+
+    fixes = []
+    errors = []
+
+    try:
+        # 1. Re-initialize database tables to ensure schema is up to date
+        db.init_db()
+        fixes.append("Database schema verified")
+
+        # 2. Clear stale balance cache
+        global wallet_balances_cache
+        cache_count = len(wallet_balances_cache)
+        wallet_balances_cache = {}
+        if cache_count > 0:
+            fixes.append(f"Cleared {cache_count} cached balances")
+
+        # 3. Check and fix internal balances for all wallets
+        conn = sqlite3.connect(db.db_path)
+        cursor = conn.cursor()
+
+        # Get all unique user_ids from wallets table
+        cursor.execute("SELECT DISTINCT user_id FROM wallets")
+        wallet_users = [row[0] for row in cursor.fetchall()]
+
+        # For each user, ensure they have internal balance entries
+        for uid in wallet_users:
+            # Get all wallets for this user
+            cursor.execute(
+                "SELECT network FROM wallets WHERE user_id = ?",
+                (uid,)
+            )
+            user_wallets = cursor.fetchall()
+
+            for (network,) in user_wallets:
+                ledger_asset = get_ledger_asset(network)
+
+                # Check if internal balance exists
+                cursor.execute(
+                    "SELECT balance FROM internal_balances WHERE user_id = ? AND asset = ?",
+                    (uid, ledger_asset)
+                )
+                balance_row = cursor.fetchone()
+
+                if not balance_row:
+                    # Create missing internal balance entry
+                    cursor.execute(
+                        "INSERT INTO internal_balances (user_id, asset, balance) VALUES (?, ?, '0')",
+                        (uid, ledger_asset)
+                    )
+                    fixes.append(f"Created missing balance entry for user {uid}: {ledger_asset}")
+
+        # 4. Fix negative balances
+        cursor.execute(
+            "SELECT user_id, asset, balance FROM internal_balances WHERE CAST(balance AS REAL) < 0"
+        )
+        negative_balances = cursor.fetchall()
+        for uid, asset, balance in negative_balances:
+            cursor.execute(
+                "UPDATE internal_balances SET balance = '0' WHERE user_id = ? AND asset = ?",
+                (uid, asset)
+            )
+            fixes.append(f"Fixed negative balance for user {uid}: {asset} ({balance} -> 0)")
+
+        # 5. Ensure user_settings exist for all users with wallets
+        for uid in wallet_users:
+            cursor.execute(
+                "SELECT current_interface FROM user_settings WHERE user_id = ?",
+                (uid,)
+            )
+            if not cursor.fetchone():
+                cursor.execute(
+                    "INSERT INTO user_settings (user_id, current_interface) VALUES (?, 1)",
+                    (uid,)
+                )
+                fixes.append(f"Created missing user_settings for user {uid}")
+
+        # 6. Check for orphaned ledger entries (optional cleanup)
+        cursor.execute(
+            "SELECT COUNT(*) FROM ledger WHERE status IS NULL OR status = ''"
+        )
+        orphaned_count = cursor.fetchone()[0]
+        if orphaned_count > 0:
+            cursor.execute(
+                "UPDATE ledger SET status = 'completed' WHERE status IS NULL OR status = ''"
+            )
+            fixes.append(f"Fixed {orphaned_count} ledger entries with missing status")
+
+        # 7. Verify wallet encryption keys are valid
+        cursor.execute("SELECT user_id, network, encrypted_private_key FROM wallets LIMIT 10")
+        sample_wallets = cursor.fetchall()
+        decryption_errors = 0
+        for uid, network, enc_key in sample_wallets:
+            try:
+                CryptoUtils.decrypt_private_key(enc_key)
+            except Exception:
+                decryption_errors += 1
+
+        if decryption_errors > 0:
+            errors.append(f"{decryption_errors} wallets have encryption issues")
+
+        conn.commit()
+        conn.close()
+
+        # 8. Verify RPC connections for each network
+        rpc_status = []
+        for network_key, network_info in NETWORKS.items():
+            try:
+                if network_info.get("type") == "evm":
+                    w3 = Web3(Web3.HTTPProvider(network_info["rpc"]))
+                    if w3.is_connected():
+                        rpc_status.append(f"{network_key}: OK")
+                    else:
+                        rpc_status.append(f"{network_key}: FAILED")
+                        errors.append(f"{network_key} RPC not responding")
+            except Exception as e:
+                rpc_status.append(f"{network_key}: ERROR")
+                errors.append(f"{network_key} RPC error: {str(e)[:30]}")
+
+    except Exception as e:
+        errors.append(f"Scan error: {str(e)}")
+        logger.error(f"Fix command error: {e}")
+
+    # Build response message
+    msg_parts = ["*Fix Scan Complete!*\n"]
+
+    if fixes:
+        msg_parts.append("\n*Fixes Applied:*")
+        for fix in fixes[:15]:  # Limit to 15 fixes to avoid message too long
+            msg_parts.append(f"- {fix}")
+        if len(fixes) > 15:
+            msg_parts.append(f"... and {len(fixes) - 15} more fixes")
+
+    if errors:
+        msg_parts.append("\n*Errors Found:*")
+        for error in errors[:10]:
+            msg_parts.append(f"- {error}")
+
+    if not fixes and not errors:
+        msg_parts.append("\nNo issues found. Bot is healthy!")
+
+    # Delete the loading message before sending final result
+    try:
+        await loading_msg.delete()
+    except Exception:
+        pass
+
+    await send_photo_with_banner(
+        update.message, "help", "\n".join(msg_parts), get_back_button("main_menu")
+    )
+
+
+async def refresh_send_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return
+    query = update.callback_query
+    await query.answer("Refreshing balance...")
+
+    parts = query.data.split("_")
+    token = parts[2]
+    network = parts[3]
+
+    token_info = TOKENS.get(token)
+    network_info = NETWORKS.get(network)
+    user_id = query.from_user.id
+    wallet = db.get_wallet(user_id, network)
+
+    if not wallet:
+        return
+
+    address = wallet["address"]
+    token_icon = token_info.get("icon", "\U0001F4B0")
+    network_icon = network_info.get("icon", "\U0001F310")
+
+    is_native = token_info.get("native", False)
+    if is_native:
+        balance_info = await BalanceChecker.get_balance(network, address)
+    else:
+        balance_info = await BalanceChecker.get_token_balance(token, network, address)
+    balance_str = balance_info.get("balance", "0")
 
     divider = "\u2501" * 24
-    menu_text = (
-        f"\U0001F3E6 *VM CRYPTO BOT*\n"
+    response_text = (
+        f"\U0001F4E4 *Deposit Address*\n"
         f"{divider}\n\n"
-        f"\U0001F447 *Choose an option below:*"
+        f"{token_icon} *Token:* {token}\n"
+        f"{network_icon} *Network:* {network_info['name']}\n"
+        f"\U0001F4B0 *Balance:* {balance_str} {token}\n\n"
+        f"\U0001F4CB *Address:*\n"
+        f"`{address}`\n\n"
+        f"\u26A0\uFE0F *Important:* Only send {token} on {network_info['name']} network!"
     )
 
-    await query.edit_message_text(
-        menu_text,
-        parse_mode="Markdown",
-        reply_markup=get_main_menu_keyboard()
+    keyboard = [
+        [InlineKeyboardButton(
+            "Refresh Balance",
+            callback_data=f"refresh_send_{token}_{network}"
+        )],
+        [InlineKeyboardButton(
+            "View on Explorer",
+            url=f"{network_info['explorer']}/address/{address}"
+        )],
+        [InlineKeyboardButton("Main Menu", callback_data="main_menu")]
+    ]
+
+    await edit_message_with_banner(
+        query, "deposit", response_text, InlineKeyboardMarkup(keyboard)
     )
+
+
+async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return ConversationHandler.END
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+    
+    if user_id in pending_withdrawals:
+        del pending_withdrawals[user_id]
+    context.user_data.clear()
+
+    menu_text = build_main_menu_text(user_id)
+
+    await send_new_message_with_banner(
+        query, "welcome", menu_text, get_main_menu_keyboard()
+    )
+    
+    return ConversationHandler.END
 
 
 async def show_wallets_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1278,62 +3183,35 @@ async def show_wallets_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
     wallets = db.get_all_wallets(user_id)
 
-    divider = "\u2501" * 24
     if not wallets:
-        text = (
-            f"\U0001F4B0 *My Wallets*\n"
-            f"{divider}\n\n"
-            f"\U0001F4ED *No wallets found*\n\n"
-            f"Create your first wallet to get started!\n"
-            f"Tap the button below \U0001F447"
-        )
+        text = "*Wallets*\n\nNo wallets found.\nCreate your first wallet."
         keyboard = [
-            [InlineKeyboardButton(
-                "\u2795 Create Wallet", callback_data="menu_generate"
-            )],
-            [InlineKeyboardButton(
-                "\U0001F3E0 Main Menu", callback_data="main_menu"
-            )]
+            [InlineKeyboardButton("Create Wallet", callback_data="menu_generate")],
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
         ]
-        await query.edit_message_text(
-            text,
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+        await edit_message_with_banner(
+            query, "wallets", text, InlineKeyboardMarkup(keyboard)
         )
         return
 
-    text = (
-        f"\U0001F4B0 *My Wallets*\n"
-        f"{divider}\n\n"
-        f"\U0001F4CA Total: *{len(wallets)}* wallet(s)\n\n"
-    )
+    text = f"*Wallets* ({len(wallets)})"
     keyboard = []
 
     for wallet in wallets:
         network = wallet["network"]
         info = NETWORKS[network]
-        text += (
-            f"{info['icon']} *{info['name']}*\n"
-            f"    `{format_address(wallet['address'])}`\n\n"
-        )
         keyboard.append([
             InlineKeyboardButton(
-                f"{info['icon']} {info['name']}",
+                info['name'],
                 callback_data=f"wallet_{network}"
             )
         ])
 
-    keyboard.append([
-        InlineKeyboardButton("\u2795 Add Wallet", callback_data="menu_generate")
-    ])
-    keyboard.append([
-        InlineKeyboardButton("\U0001F3E0 Main Menu", callback_data="main_menu")
-    ])
+    keyboard.append([InlineKeyboardButton("Add Wallet", callback_data="menu_generate")])
+    keyboard.append([InlineKeyboardButton("Home", callback_data="main_menu")])
 
-    await query.edit_message_text(
-        text,
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+    await edit_message_with_banner(
+        query, "wallets", text, InlineKeyboardMarkup(keyboard)
     )
 
 
@@ -1351,26 +3229,22 @@ async def show_wallet_details(
     wallet = db.get_wallet(user_id, network)
 
     if not wallet:
-        await query.edit_message_text(
-            f"\U0001F6AB *Wallet Not Found*\n\n"
-            f"No wallet exists for {NETWORKS[network]['name']}",
-            parse_mode="Markdown",
-            reply_markup=get_back_button("menu_wallets")
+        await edit_message_with_banner(
+            query, "wallet",
+            f"*Wallet Not Found*\n\nNo wallet exists for {NETWORKS[network]['name']}",
+            get_back_button("menu_wallets")
         )
         return
 
     info = NETWORKS[network]
-    divider = "\u2501" * 24
-    await query.edit_message_text(
-        f"{info['icon']} *{info['name']} Wallet*\n"
-        f"{divider}\n\n"
-        f"\U0001F4CD *Address*\n"
-        f"    `{wallet['address']}`\n\n"
-        f"\U0001F4B0 *Balance*\n"
-        f"    Tap refresh to check\n\n"
-        f"\U0001F517 *Network*: {info['symbol']}",
-        parse_mode="Markdown",
-        reply_markup=get_wallet_card_keyboard(network)
+    text = (
+        f"*{info['name']} Wallet*\n\n"
+        f"*Address:*\n`{wallet['address']}`\n\n"
+        f"*Balance:* Tap refresh to check\n\n"
+        f"*Network:* {info['name']}"
+    )
+    await edit_message_with_banner(
+        query, "wallet", text, get_wallet_card_keyboard(network)
     )
 
 
@@ -1385,32 +3259,33 @@ async def refresh_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     wallet = db.get_wallet(user_id, network)
 
     if not wallet:
-        await query.edit_message_text(
-            f"\u26a0\ufe0f No wallet found for {NETWORKS[network]['name']}",
-            reply_markup=get_back_button("menu_wallets")
+        await edit_message_with_banner(
+            query, "wallet",
+            f"*No Wallet*\n\nNo wallet found for {NETWORKS[network]['name']}",
+            get_back_button("menu_wallets")
         )
         return
 
     info = NETWORKS[network]
 
-    await query.edit_message_text(
-        f"{info['icon']} *{info['name']} Wallet*\n\n"
-        f"\U0001F4CD *Address:*\n`{wallet['address']}`\n\n"
-        f"\u23f3 *Fetching balance...*",
-        parse_mode="Markdown"
+    await edit_message_with_banner(
+        query, "wallet",
+        f"*{info['name']} Wallet*\n\n*Address:*\n`{wallet['address']}`\n\n*Fetching balance...*",
+        None
     )
 
     balance_info = await BalanceChecker.get_balance(network, wallet["address"])
     balance_str = balance_info.get("balance", "Error")
     symbol = balance_info.get("symbol", info["symbol"])
 
-    await query.edit_message_text(
-        f"{info['icon']} *{info['name']} Wallet*\n\n"
-        f"\U0001F4CD *Address:*\n`{wallet['address']}`\n\n"
-        f"\U0001F4B0 *Balance:* `{balance_str} {symbol}`\n\n"
-        f"\U0001F517 *Network:* {info['name']}",
-        parse_mode="Markdown",
-        reply_markup=get_wallet_card_keyboard(network)
+    text = (
+        f"*{info['name']} Wallet*\n\n"
+        f"*Address:*\n`{wallet['address']}`\n\n"
+        f"*Balance:* `{balance_str} {symbol}`\n\n"
+        f"*Network:* {info['name']}"
+    )
+    await edit_message_with_banner(
+        query, "wallet", text, get_wallet_card_keyboard(network)
     )
 
 
@@ -1422,19 +3297,172 @@ async def show_generate_menu(
         return
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
+
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    network_names = [f"{info['name']} ({key})" for key, info in NETWORKS.items()]
+    networks_str = ", ".join(network_names)
 
     text = (
-        "\u2795 *Generate New Wallet*\n\n"
-        "Select a network to generate a new wallet:\n\n"
-        "\u26a0\ufe0f *Note:* If you already have a wallet for a network, "
-        "generating a new one will replace it."
+        "\U0001F4B3 *Generate Wallet*\n\n"
+        "Which network would you like to generate a wallet for?\n\n"
+        f"_Available networks: {networks_str}_\n\n"
+        "Just type the network name (e.g., 'Ethereum', 'BSC', 'Solana')"
     )
 
-    await query.edit_message_text(
-        text,
+    keyboard = [
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("generate"), "rb"),
+        caption=text,
         parse_mode="Markdown",
-        reply_markup=get_network_keyboard("gen", include_tokens=False)
+        reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    context.user_data["generate_msg_id"] = msg.message_id
+
+    return GENERATE_NETWORK
+
+
+async def receive_generate_network(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive and parse network from user's input for wallet generation."""
+    text = update.message.text.strip()
+    chat_id = update.message.chat_id
+    user_id = update.effective_user.id
+
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if "generate_msg_id" in context.user_data:
+        try:
+            await context.bot.delete_message(chat_id, context.user_data["generate_msg_id"])
+        except Exception:
+            pass
+
+    network = detect_network_from_text(text)
+
+    if not network:
+        network_names = [f"{info['name']} ({key})" for key, info in NETWORKS.items()]
+        networks_str = ", ".join(network_names)
+        
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("generate"), "rb"),
+            caption=(
+                "\u26a0\ufe0f *Network Not Recognized*\n\n"
+                f"I couldn't understand which network you want.\n\n"
+                f"_Available networks: {networks_str}_\n\n"
+                "Please try again (e.g., 'Ethereum', 'BSC', 'Polygon')"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+        )
+        context.user_data["generate_msg_id"] = msg.message_id
+        return GENERATE_NETWORK
+
+    context.user_data["generate_network"] = network
+    info = NETWORKS[network]
+
+    existing = db.get_wallet(user_id, network)
+    if existing:
+        keyboard = [
+            [
+                InlineKeyboardButton("Yes, Replace", callback_data="confirm_generate_ai"),
+                InlineKeyboardButton("Cancel", callback_data="main_menu")
+            ]
+        ]
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("generate"), "rb"),
+            caption=(
+                f"\u26a0\ufe0f *Warning*\n\n"
+                f"You already have a {info['name']} wallet.\n"
+                f"Generating a new one will replace it.\n\n"
+                f"Do you want to proceed?"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        context.user_data["generate_msg_id"] = msg.message_id
+        return GENERATE_CONFIRM
+
+    return await do_generate_wallet_ai(update, context, chat_id, network, user_id)
+
+
+async def confirm_generate_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Confirm wallet generation after warning."""
+    query = update.callback_query
+    await query.answer()
+    
+    chat_id = query.message.chat_id
+    user_id = query.from_user.id
+    network = context.user_data.get("generate_network")
+    
+    if not network:
+        await query.message.delete()
+        return ConversationHandler.END
+    
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+    
+    return await do_generate_wallet_ai(update, context, chat_id, network, user_id)
+
+
+async def do_generate_wallet_ai(update, context, chat_id: int, network: str, user_id: int):
+    """Generate wallet using AI conversational flow."""
+    info = NETWORKS[network]
+    logger.info(f"User {user_id} generating {network} wallet via AI flow")
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("generate"), "rb"),
+        caption=f"*Generating {info['name']} wallet...*",
+        parse_mode="Markdown"
+    )
+
+    try:
+        address, private_key = WalletGenerator.generate_wallet(network)
+        encrypted_key = CryptoUtils.encrypt_private_key(private_key)
+        db.save_wallet(user_id, network, address, encrypted_key)
+        logger.info(f"User {user_id} generated {network} wallet: {address[:10]}...")
+
+        keyboard = [
+            [
+                InlineKeyboardButton("Check Balance", callback_data=f"refresh_{network}"),
+                InlineKeyboardButton("Deposit", callback_data=f"deposit_{network}")
+            ],
+            [InlineKeyboardButton("Generate Another", callback_data="menu_generate")],
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
+        ]
+
+        await msg.edit_caption(
+            caption=(
+                f"\u2705 *Wallet Generated!*\n\n"
+                f"*Network:* {info['name']}\n"
+                f"*Address:*\n`{address}`"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    except Exception as e:
+        logger.error(f"Error generating wallet: {e}")
+        await msg.edit_caption(
+            caption=f"\u274c *Error*\n\n{str(e)}",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="menu_generate")]])
+        )
+
+    return ConversationHandler.END
 
 
 async def generate_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1452,24 +3480,22 @@ async def generate_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard = [
             [
                 InlineKeyboardButton(
-                    "\u2705 Yes, Replace",
+                    "Yes, Replace",
                     callback_data=f"confirmgen_{network}"
                 ),
                 InlineKeyboardButton(
-                    "\u274c Cancel",
+                    "Cancel",
                     callback_data="menu_generate"
                 )
             ]
         ]
-        await query.edit_message_text(
-            f"\u26a0\ufe0f *Warning*\n\n"
-            f"You already have a {info['name']} wallet:\n"
-            f"`{existing['address']}`\n\n"
-            f"Generating a new wallet will *replace* this one.\n"
-            f"Make sure you have withdrawn all funds first!\n\n"
-            f"Do you want to continue?",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+        text = (
+            f"*Warning*\n\n"
+            f"You already have a {info['name']} wallet.\n"
+            f"Generating new will replace it."
+        )
+        await edit_message_with_banner(
+            query, "generate", text, InlineKeyboardMarkup(keyboard)
         )
         return
 
@@ -1493,57 +3519,43 @@ async def confirm_generate_wallet(
 
 async def do_generate_wallet(query, network: str, user_id: int):
     info = NETWORKS[network]
+    logger.info(f"User {user_id} generating {network} wallet")
 
-    await query.edit_message_text(
-        f"\u23f3 *Generating {info['name']} wallet...*",
-        parse_mode="Markdown"
+    await edit_message_with_banner(
+        query, "generate", f"*Generating {info['name']} wallet...*", None
     )
 
     try:
         address, private_key = WalletGenerator.generate_wallet(network)
         encrypted_key = CryptoUtils.encrypt_private_key(private_key)
         db.save_wallet(user_id, network, address, encrypted_key)
+        logger.info(f"User {user_id} generated {network} wallet: {address[:10]}...")
 
         keyboard = [
             [
                 InlineKeyboardButton(
-                    "\U0001F4CA Check Balance",
-                    callback_data=f"refresh_{network}"
+                    "Check Balance", callback_data=f"refresh_{network}"
                 ),
                 InlineKeyboardButton(
-                    "\U0001F4E5 Deposit",
-                    callback_data=f"deposit_{network}"
+                    "Deposit", callback_data=f"deposit_{network}"
                 )
             ],
-            [
-                InlineKeyboardButton(
-                    "\u2795 Generate Another",
-                    callback_data="menu_generate"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "\U0001F3E0 Main Menu",
-                    callback_data="main_menu"
-                )
-            ]
+            [InlineKeyboardButton("Generate Another", callback_data="menu_generate")],
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
         ]
 
-        await query.edit_message_text(
-            f"\u2705 *Wallet Generated Successfully!*\n\n"
-            f"{info['icon']} *Network:* {info['name']}\n\n"
-            f"\U0001F4CD *Your Address:*\n`{address}`\n\n"
-            f"\U0001F512 Your private key has been securely encrypted.\n\n"
-            f"\U0001F447 *What would you like to do next?*",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+        text = (
+            f"*Wallet Generated!*\n\n"
+            f"*Network:* {info['name']}\n"
+            f"*Address:*\n`{address}`"
+        )
+        await edit_message_with_banner(
+            query, "generate", text, InlineKeyboardMarkup(keyboard)
         )
     except Exception as e:
         logger.error(f"Error generating wallet: {e}")
-        await query.edit_message_text(
-            f"\u274c *Error generating wallet*\n\n{str(e)}",
-            parse_mode="Markdown",
-            reply_markup=get_back_button("menu_generate")
+        await edit_message_with_banner(
+            query, "generate", f"*Error*\n\n{str(e)}", get_back_button("menu_generate")
         )
 
 
@@ -1552,17 +3564,267 @@ async def show_deposit_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
+
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
 
     text = (
-        "\U0001F4E5 *Deposit Funds*\n\n"
-        "Select a network to view your deposit address:"
+        "\U0001F4E5 *Deposit*\n\n"
+        "Which token would you like to deposit?\n\n"
+        "Type the token name (e.g., `USDT`, `ETH`, `SOL`)\n\n"
+        "_Tap the button below to see all supported tokens_"
     )
 
-    await query.edit_message_text(
-        text,
+    keyboard = [
+        [InlineKeyboardButton("\U0001F4CB View Supported Tokens", callback_data="show_tokens_list_deposit")],
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("deposit"), "rb"),
+        caption=text,
         parse_mode="Markdown",
-        reply_markup=get_network_keyboard("deposit")
+        reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    context.user_data["deposit_msg_id"] = msg.message_id
+
+    return DEPOSIT_TOKEN
+
+
+async def receive_deposit_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive and parse token from user's natural language input for deposit."""
+    text = update.message.text.strip()
+    chat_id = update.message.chat_id
+    user_id = update.effective_user.id
+
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if "deposit_msg_id" in context.user_data:
+        try:
+            await context.bot.delete_message(chat_id, context.user_data["deposit_msg_id"])
+        except Exception:
+            pass
+
+    token = detect_token_from_text(text)
+
+    if not token:
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("deposit"), "rb"),
+            caption=(
+                "\u26a0\ufe0f *Token Not Recognized*\n\n"
+                f"I couldn't understand which token you want to deposit.\n\n"
+                "Please try again (e.g., 'USDT', 'ETH', 'solana')\n\n"
+                "_Tap the button below to see all supported tokens_"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("\U0001F4CB View Supported Tokens", callback_data="show_tokens_list_deposit")],
+                [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+            ])
+        )
+        context.user_data["deposit_msg_id"] = msg.message_id
+        return DEPOSIT_TOKEN
+
+    context.user_data["deposit_token"] = token
+    available_networks = get_available_networks_for_token(token)
+
+    if len(available_networks) == 1:
+        context.user_data["deposit_network"] = available_networks[0]
+        return await ask_deposit_confirmation(update, context, chat_id)
+
+    network_names = [f"{NETWORKS.get(n, {}).get('name', n)} ({n})" for n in available_networks]
+    networks_str = ", ".join(network_names)
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("deposit"), "rb"),
+        caption=(
+            f"\U0001F4E5 *Deposit {token}*\n\n"
+            f"Which network would you like to use?\n\n"
+            f"_Available networks: {networks_str}_\n\n"
+            "Just type the network name (e.g., 'Polygon', 'BSC', 'Ethereum')"
+        ),
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+    )
+    context.user_data["deposit_msg_id"] = msg.message_id
+
+    return DEPOSIT_NETWORK
+
+
+async def receive_deposit_network(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive and parse network from user's natural language input for deposit."""
+    text = update.message.text.strip()
+    chat_id = update.message.chat_id
+
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if "deposit_msg_id" in context.user_data:
+        try:
+            await context.bot.delete_message(chat_id, context.user_data["deposit_msg_id"])
+        except Exception:
+            pass
+
+    token = context.user_data.get("deposit_token")
+    available_networks = get_available_networks_for_token(token)
+
+    network = detect_network_from_text(text)
+
+    if not network or network not in available_networks:
+        network_names = [f"{NETWORKS.get(n, {}).get('name', n)} ({n})" for n in available_networks]
+        networks_str = ", ".join(network_names)
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("deposit"), "rb"),
+            caption=(
+                f"\u26a0\ufe0f *Network Not Recognized*\n\n"
+                f"I couldn't understand which network you want to use for {token}.\n\n"
+                f"_Available networks: {networks_str}_\n\n"
+                "Please try again (e.g., 'Polygon', 'BSC', 'Ethereum')"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+        )
+        context.user_data["deposit_msg_id"] = msg.message_id
+        return DEPOSIT_NETWORK
+
+    context.user_data["deposit_network"] = network
+    return await ask_deposit_confirmation(update, context, chat_id)
+
+
+async def ask_deposit_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    """Ask user to confirm their token and network selection for deposit."""
+    token = context.user_data.get("deposit_token")
+    network = context.user_data.get("deposit_network")
+
+    token_info = TOKENS.get(token, {})
+    network_info = NETWORKS.get(network, {})
+
+    keyboard = [
+        [
+            InlineKeyboardButton("\u2705 Yes, proceed", callback_data="confirm_deposit_selection"),
+            InlineKeyboardButton("\u274c No, restart", callback_data="menu_deposit")
+        ]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("deposit"), "rb"),
+        caption=(
+            f"\U0001F4E5 *Confirm Deposit*\n\n"
+            f"{token_info.get('icon', '')} *Token:* {token_info.get('name', token)} ({token})\n"
+            f"{network_info.get('icon', '')} *Network:* {network_info.get('name', network)}\n\n"
+            "Is this correct?"
+        ),
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["deposit_msg_id"] = msg.message_id
+
+    return DEPOSIT_CONFIRM_SELECTION
+
+
+async def confirm_deposit_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User confirmed their token/network selection, show deposit address."""
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.message.chat_id
+    user_id = query.from_user.id
+
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    token = context.user_data.get("deposit_token")
+    network = context.user_data.get("deposit_network")
+
+    token_info = TOKENS.get(token, {})
+    network_info = NETWORKS.get(network, {})
+
+    wallet = db.get_wallet(user_id, network)
+    if not wallet:
+        keyboard = [
+            [InlineKeyboardButton(f"\u2795 Generate {network_info['name']} Wallet", callback_data=f"gen_{network}")],
+            [InlineKeyboardButton("\U0001F519 Back", callback_data="menu_deposit")]
+        ]
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"\u26a0\ufe0f *No {network_info['name']} Wallet*\n\nGenerate a wallet first to deposit.",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return ConversationHandler.END
+
+    address = wallet["address"]
+    qr_buffer = generate_qr_code(address)
+
+    if token in ["USDT", "USDC"]:
+        token_balance_result = await BalanceChecker.get_token_balance(token, network, address)
+        if "error" in token_balance_result:
+            balance_display = f"`0` {token}"
+        else:
+            balance_display = f"`{token_balance_result.get('balance', '0')}` {token}"
+    else:
+        if network == "SOLANA":
+            balance_result = await BalanceChecker.get_solana_balance(address)
+        elif network == "TRON":
+            balance_result = await BalanceChecker.get_tron_balance(address)
+        elif network == "LTC":
+            balance_result = await BalanceChecker.get_ltc_balance(address)
+        else:
+            balance_result = await BalanceChecker.get_evm_balance(network, address)
+        
+        if isinstance(balance_result, dict):
+            if "error" in balance_result:
+                balance_display = f"`0` {token}"
+            else:
+                balance_display = f"`{balance_result.get('balance', '0')}` {token}"
+        else:
+            balance_display = f"`{balance_result}` {token}"
+
+    keyboard = [
+        [InlineKeyboardButton("\U0001F504 Refresh Balance", callback_data=f"refresh_dep_{token}_{network}")],
+        [InlineKeyboardButton("\U0001F3E0 Main Menu", callback_data="main_menu")]
+    ]
+
+    caption_text = (
+        f"\U0001F4E5 *Deposit {token}*\n\n"
+        f"{token_info.get('icon', '')} *Token:* {token}\n"
+        f"{network_info.get('icon', '')} *Network:* {network_info.get('name', network)}\n\n"
+        f"\U0001F4CD *Deposit Address:*\n`{address}`\n\n"
+        f"\U0001F4B0 *Current Balance:* {balance_display}\n\n"
+        f"\u26a0\ufe0f _Only send {token} on {network_info.get('name', network)} network!_"
+    )
+
+    if qr_buffer:
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=qr_buffer,
+            caption=caption_text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    else:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=caption_text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+    return ConversationHandler.END
 
 
 async def show_deposit_address(
@@ -1573,6 +3835,7 @@ async def show_deposit_address(
         return
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
 
     network = query.data.split("_")[1]
     user_id = query.from_user.id
@@ -1582,20 +3845,16 @@ async def show_deposit_address(
     if not wallet:
         keyboard = [
             [InlineKeyboardButton(
-                f"\u2795 Generate {info['name']} Wallet",
+                f"Generate {info['name']} Wallet",
                 callback_data=f"gen_{network}"
             )],
-            [InlineKeyboardButton(
-                "\U0001F519 Back",
-                callback_data="menu_deposit"
-            )]
+            [InlineKeyboardButton("Back", callback_data="menu_deposit")]
         ]
-        await query.edit_message_text(
-            f"\u26a0\ufe0f *No Wallet Found*\n\n"
-            f"You don't have a {info['name']} wallet yet.\n"
+        await edit_message_with_banner(
+            query, "deposit",
+            f"*No Wallet Found*\n\nYou don't have a {info['name']} wallet yet.\n"
             f"Generate one first to get a deposit address.",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            InlineKeyboardMarkup(keyboard)
         )
         return
 
@@ -1631,17 +3890,49 @@ async def show_deposit_address(
         )]
     ]
 
-    await query.edit_message_text(
-        f"\U0001F4E5 *Deposit {info['symbol']}*\n\n"
-        f"{info['icon']} *Network:* {info['name']}\n\n"
-        f"\U0001F4CD *Your Deposit Address:*\n"
-        f"`{wallet['address']}`\n\n"
-        f"\u2139\ufe0f Tap the address to copy it.\n\n"
-        f"\u26a0\ufe0f *Important:* Only send {info['symbol']} "
-        f"and {info['name']} tokens to this address!",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+    text = (
+        f"*Deposit {info['symbol']}*\n\n"
+        f"*Network:* {info['name']}\n\n"
+        f"*Your Deposit Address:*\n`{wallet['address']}`\n\n"
+        f"Tap the address to copy it.\n\n"
+        f"*Important:* Only send {info['symbol']} and {info['name']} tokens to this address!"
     )
+
+    # Try to edit the message first, fall back to delete/send for QR code
+    try:
+        if query.message.photo:
+            await query.message.edit_caption(
+                caption=text,
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+            return
+    except Exception:
+        pass
+
+    # Need to send new message with QR code
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    qr_image = generate_qr_code(wallet['address'])
+    if qr_image:
+        from telegram import InputFile
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=InputFile(qr_image, filename="deposit_qr.png"),
+            caption=text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    else:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
 
 
 async def show_token_deposit_networks(
@@ -1657,9 +3948,8 @@ async def show_token_deposit_networks(
     token_info = TOKENS.get(token)
 
     if not token_info:
-        await query.edit_message_text(
-            "\u26a0\ufe0f Token not found.",
-            reply_markup=get_back_button("menu_deposit")
+        await edit_message_with_banner(
+            query, "deposit", "*Token not found.*", get_back_button("menu_deposit")
         )
         return
 
@@ -1667,21 +3957,16 @@ async def show_token_deposit_networks(
     for network_key in token_info["networks"].keys():
         network_info = NETWORKS.get(network_key, {})
         btn = InlineKeyboardButton(
-            f"{network_info.get('icon', '')} {network_info.get('name', network_key)}",
+            f"{network_info.get('name', network_key)}",
             callback_data=f"tokendep_{token}_{network_key}"
         )
         keyboard.append([btn])
 
-    keyboard.append([InlineKeyboardButton(
-        "\U0001F519 Back",
-        callback_data="menu_deposit"
-    )])
+    keyboard.append([InlineKeyboardButton("Back", callback_data="menu_deposit")])
 
-    await query.edit_message_text(
-        f"{token_info['icon']} *Deposit {token_info['symbol']}*\n\n"
-        f"Select the network to deposit {token_info['symbol']}:",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+    text = f"*Deposit {token_info['symbol']}*\n\nSelect the network to deposit:"
+    await edit_message_with_banner(
+        query, "deposit", text, InlineKeyboardMarkup(keyboard)
     )
 
 
@@ -1693,6 +3978,7 @@ async def show_token_deposit_address(
         return
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
 
     parts = query.data.split("_")
     token = parts[1]
@@ -1706,20 +3992,16 @@ async def show_token_deposit_address(
     if not wallet:
         keyboard = [
             [InlineKeyboardButton(
-                f"\u2795 Generate {network_info['name']} Wallet",
+                f"Generate {network_info['name']} Wallet",
                 callback_data=f"gen_{network}"
             )],
-            [InlineKeyboardButton(
-                "\U0001F519 Back",
-                callback_data=f"deposit_token_{token}"
-            )]
+            [InlineKeyboardButton("Back", callback_data=f"deposit_token_{token}")]
         ]
-        await query.edit_message_text(
-            f"\u26a0\ufe0f *No Wallet Found*\n\n"
-            f"You need a {network_info['name']} wallet to receive {token_info['symbol']}.\n"
-            f"Generate one first.",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+        await edit_message_with_banner(
+            query, "deposit",
+            f"*No Wallet Found*\n\nYou need a {network_info['name']} wallet to receive "
+            f"{token_info['symbol']}.\nGenerate one first.",
+            InlineKeyboardMarkup(keyboard)
         )
         return
 
@@ -1745,17 +4027,279 @@ async def show_token_deposit_address(
         )]
     ]
 
-    await query.edit_message_text(
-        f"{token_info['icon']} *Deposit {token_info['symbol']}*\n\n"
-        f"{network_info['icon']} *Network:* {network_info['name']}\n\n"
-        f"\U0001F4CD *Your Deposit Address:*\n"
-        f"`{wallet['address']}`\n\n"
-        f"\u2139\ufe0f Tap the address to copy it.\n\n"
-        f"\u26a0\ufe0f *Important:* Only send {token_info['symbol']} "
-        f"({network_info['name']} network) to this address!",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+    text = (
+        f"*Deposit {token_info['symbol']}*\n\n"
+        f"*Network:* {network_info['name']}\n\n"
+        f"*Your Deposit Address:*\n`{wallet['address']}`\n\n"
+        f"Tap the address to copy it.\n\n"
+        f"*Important:* Only send {token_info['symbol']} ({network_info['name']} network) "
+        f"to this address!"
     )
+
+    # Try to edit the message first, fall back to delete/send for QR code
+    try:
+        if query.message.photo:
+            await query.message.edit_caption(
+                caption=text,
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+            return
+    except Exception:
+        pass
+
+    # Need to send new message with QR code
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    qr_image = generate_qr_code(wallet['address'])
+    if qr_image:
+        from telegram import InputFile
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=InputFile(qr_image, filename="deposit_qr.png"),
+            caption=text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    else:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+
+async def show_combo_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return
+    query = update.callback_query
+    await query.answer("Loading...")
+    chat_id = query.message.chat_id
+
+    parts = query.data.split("_")
+    token = parts[2]
+    network = parts[3]
+
+    token_info = TOKENS.get(token)
+    network_info = NETWORKS.get(network)
+    user_id = query.from_user.id
+    wallet = db.get_wallet(user_id, network)
+
+    network_short = network
+    if network == "TRON":
+        network_short = "TRX"
+    elif network == "SOLANA":
+        network_short = "SOL"
+
+    if not wallet:
+        keyboard = [
+            [InlineKeyboardButton(
+                f"Create {network_info['name']} Wallet",
+                callback_data=f"gen_{network}"
+            )],
+            [InlineKeyboardButton("Back", callback_data="menu_deposit")]
+        ]
+        text = f"*No Wallet*\nCreate a {network_info['name']} wallet first."
+        await edit_message_with_banner(
+            query, "deposit", text, InlineKeyboardMarkup(keyboard)
+        )
+        return
+
+    is_native = token_info.get("native", False)
+    if is_native:
+        balance_info = await BalanceChecker.get_balance(network, wallet["address"])
+    else:
+        balance_info = await BalanceChecker.get_token_balance(token, network, wallet["address"])
+    balance_str = balance_info.get("balance", "0")
+
+    if network == "SOLANA":
+        explorer_url = f"{network_info['explorer']}/account/{wallet['address']}"
+    elif network == "TRON":
+        explorer_url = f"{network_info['explorer']}/#/address/{wallet['address']}"
+    else:
+        explorer_url = f"{network_info['explorer']}/address/{wallet['address']}"
+
+    keyboard = [
+        [InlineKeyboardButton("Refresh", callback_data=f"refresh_dep_{token}_{network}")],
+        [InlineKeyboardButton("Explorer", url=explorer_url)],
+        [InlineKeyboardButton("Back", callback_data="menu_deposit")],
+        [InlineKeyboardButton("Home", callback_data="main_menu")]
+    ]
+
+    text = (
+        f"*Deposit {token}[{network_short}]*\n\n"
+        f"Balance: {balance_str} {token}\n\n"
+        f"*Address:*\n`{wallet['address']}`"
+    )
+
+    # Try to edit the message first, fall back to delete/send for QR code
+    try:
+        if query.message.photo:
+            await query.message.edit_caption(
+                caption=text,
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+            return
+    except Exception:
+        pass
+
+    # Need to send new message with QR code
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    qr_image = generate_qr_code(wallet['address'])
+    if qr_image:
+        from telegram import InputFile
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=InputFile(qr_image, filename="deposit_qr.png"),
+            caption=text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    else:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+
+async def refresh_deposit_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return
+    query = update.callback_query
+    await query.answer("Refreshing...")
+
+    parts = query.data.split("_")
+    token = parts[2]
+    network = parts[3]
+
+    token_info = TOKENS.get(token)
+    network_info = NETWORKS.get(network)
+    user_id = query.from_user.id
+    wallet = db.get_wallet(user_id, network)
+
+    network_short = network
+    if network == "TRON":
+        network_short = "TRX"
+    elif network == "SOLANA":
+        network_short = "SOL"
+
+    if not wallet:
+        return
+
+    is_native = token_info.get("native", False)
+    if is_native:
+        balance_info = await BalanceChecker.get_balance(network, wallet["address"])
+    else:
+        balance_info = await BalanceChecker.get_token_balance(token, network, wallet["address"])
+    balance_str = balance_info.get("balance", "0")
+
+    if network == "SOLANA":
+        explorer_url = f"{network_info['explorer']}/account/{wallet['address']}"
+    elif network == "TRON":
+        explorer_url = f"{network_info['explorer']}/#/address/{wallet['address']}"
+    else:
+        explorer_url = f"{network_info['explorer']}/address/{wallet['address']}"
+
+    keyboard = [
+        [InlineKeyboardButton("Refresh", callback_data=f"refresh_dep_{token}_{network}")],
+        [InlineKeyboardButton("Explorer", url=explorer_url)],
+        [InlineKeyboardButton("Back", callback_data="menu_deposit")],
+        [InlineKeyboardButton("Home", callback_data="main_menu")]
+    ]
+
+    text = (
+        f"*Deposit {token}[{network_short}]*\n\n"
+        f"Balance: {balance_str} {token}\n\n"
+        f"*Address:*\n`{wallet['address']}`"
+    )
+    await edit_message_with_banner(
+        query, "deposit", text, InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def show_combo_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return ConversationHandler.END
+    query = update.callback_query
+    await query.answer("Loading...")
+
+    parts = query.data.split("_")
+    token = parts[2]
+    network = parts[3]
+
+    token_info = TOKENS.get(token)
+    network_info = NETWORKS.get(network)
+    user_id = query.from_user.id
+    wallet = db.get_wallet(user_id, network)
+
+    network_short = network
+    if network == "TRON":
+        network_short = "TRX"
+    elif network == "SOLANA":
+        network_short = "SOL"
+
+    if not wallet:
+        keyboard = [
+            [InlineKeyboardButton(
+                f"Create {network_info['name']} Wallet",
+                callback_data=f"gen_{network}"
+            )],
+            [InlineKeyboardButton("Back", callback_data="menu_withdraw")]
+        ]
+        await edit_message_with_banner(
+            query, "withdraw",
+            f"*No Wallet*\nCreate a {network_info['name']} wallet first.",
+            InlineKeyboardMarkup(keyboard)
+        )
+        return ConversationHandler.END
+
+    # Use internal ledger balance instead of on-chain balance
+    # This allows cross-network withdrawals
+    is_native = token_info.get("native", False)
+    if is_native:
+        ledger_asset = get_ledger_asset(network)
+    else:
+        ledger_asset = get_ledger_asset(network, token)
+    internal_balance = db.get_internal_balance(user_id, ledger_asset)
+    balance_str = str(internal_balance)
+
+    context.user_data["withdraw_network"] = network
+    context.user_data["withdraw_token"] = token
+    context.user_data["withdraw_balance"] = balance_str
+    context.user_data["withdraw_is_native"] = is_native
+    if not is_native and token_info and network in token_info.get("networks", {}):
+        network_data = token_info["networks"][network]
+        if isinstance(network_data, dict) and "address" in network_data:
+            context.user_data["withdraw_token_address"] = network_data["address"]
+        else:
+            context.user_data["withdraw_token_address"] = None
+    else:
+        context.user_data["withdraw_token_address"] = None
+
+    keyboard = [[InlineKeyboardButton("Cancel", callback_data="cancel_withdraw")]]
+
+    text = (
+        f"*Withdraw {token}[{network_short}]*\n\n"
+        f"Network: {network_info['name']}\n"
+        f"Available: {balance_str} {token}\n\n"
+        f"Step 1/3: Enter amount\nReply with the amount (e.g., 0.1)"
+    )
+    await edit_message_with_banner(
+        query, "withdraw", text, InlineKeyboardMarkup(keyboard)
+    )
+
+    return WITHDRAW_AMOUNT
 
 
 async def show_token_withdraw_networks(
@@ -1771,9 +4315,8 @@ async def show_token_withdraw_networks(
     token_info = TOKENS.get(token)
 
     if not token_info:
-        await query.edit_message_text(
-            "\u26a0\ufe0f Token not found.",
-            reply_markup=get_back_button("menu_withdraw")
+        await edit_message_with_banner(
+            query, "withdraw", "*Token not found.*", get_back_button("menu_withdraw")
         )
         return
 
@@ -1781,21 +4324,16 @@ async def show_token_withdraw_networks(
     for network_key in token_info["networks"].keys():
         network_info = NETWORKS.get(network_key, {})
         btn = InlineKeyboardButton(
-            f"{network_info.get('icon', '')} {network_info.get('name', network_key)}",
+            f"{network_info.get('name', network_key)}",
             callback_data=f"tokenwd_{token}_{network_key}"
         )
         keyboard.append([btn])
 
-    keyboard.append([InlineKeyboardButton(
-        "\U0001F519 Back",
-        callback_data="menu_withdraw"
-    )])
+    keyboard.append([InlineKeyboardButton("Back", callback_data="menu_withdraw")])
 
-    await query.edit_message_text(
-        f"{token_info['icon']} *Withdraw {token_info['symbol']}*\n\n"
-        f"Select the network to withdraw {token_info['symbol']}:",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+    text = f"*Withdraw {token_info['symbol']}*\n\nSelect the network to withdraw:"
+    await edit_message_with_banner(
+        query, "withdraw", text, InlineKeyboardMarkup(keyboard)
     )
 
 
@@ -1820,26 +4358,24 @@ async def show_token_withdraw_info(
     if not wallet:
         keyboard = [
             [InlineKeyboardButton(
-                f"\u2795 Generate {network_info['name']} Wallet",
+                f"Generate {network_info['name']} Wallet",
                 callback_data=f"gen_{network}"
             )],
-            [InlineKeyboardButton(
-                "\U0001F519 Back",
-                callback_data=f"withdraw_token_{token}"
-            )]
+            [InlineKeyboardButton("Back", callback_data=f"withdraw_token_{token}")]
         ]
-        await query.edit_message_text(
-            f"\u26a0\ufe0f *No Wallet Found*\n\n"
-            f"You need a {network_info['name']} wallet to withdraw {token_info['symbol']}.",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+        await edit_message_with_banner(
+            query, "withdraw",
+            f"*No Wallet Found*\n\nYou need a {network_info['name']} wallet to withdraw "
+            f"{token_info['symbol']}.",
+            InlineKeyboardMarkup(keyboard)
         )
         return ConversationHandler.END
 
-    balance_info = await BalanceChecker.get_token_balance(
-        token, network, wallet["address"]
-    )
-    balance_str = balance_info.get("balance", "0")
+    # Use internal ledger balance instead of on-chain balance
+    # This allows cross-network withdrawals (e.g., deposit on BSC, withdraw on TRC20)
+    ledger_asset = get_ledger_asset(network, token)
+    internal_balance = db.get_internal_balance(user_id, ledger_asset)
+    balance_str = str(internal_balance)
 
     network_token = token_info["networks"][network]
     is_native = network_token.get("native", False)
@@ -1849,21 +4385,17 @@ async def show_token_withdraw_info(
     context.user_data["withdraw_token"] = token
     context.user_data["withdraw_token_address"] = None if is_native else network_token["address"]
 
-    keyboard = [
-        [InlineKeyboardButton(
-            "\u274c Cancel",
-            callback_data="cancel_withdraw"
-        )]
-    ]
+    keyboard = [[InlineKeyboardButton("Cancel", callback_data="cancel_withdraw")]]
 
-    await query.edit_message_text(
-        f"{token_info['icon']} *Withdraw {token_info['symbol']}*\n\n"
-        f"{network_info['icon']} *Network:* {network_info['name']}\n"
-        f"\U0001F4B0 *Available:* `{balance_str} {token_info['symbol']}`\n\n"
-        f"\U0001F4DD *Step 1/3:* Enter the amount to withdraw:\n\n"
-        f"_Reply with the amount (e.g., 10)_",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+    text = (
+        f"*Withdraw {token_info['symbol']}*\n\n"
+        f"*Network:* {network_info['name']}\n"
+        f"*Available:* `{balance_str} {token_info['symbol']}`\n\n"
+        f"*Step 1/3:* Enter the amount to withdraw:\n\n"
+        f"Reply with the amount (e.g., 10)"
+    )
+    await edit_message_with_banner(
+        query, "withdraw", text, InlineKeyboardMarkup(keyboard)
     )
 
     return WITHDRAW_AMOUNT
@@ -1874,55 +4406,222 @@ async def show_balance_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
+
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    network_names = [f"{info['name']} ({key})" for key, info in NETWORKS.items()]
+    networks_str = ", ".join(network_names)
+
+    text = (
+        "\U0001F4B0 *Check Balance*\n\n"
+        "Which network would you like to check?\n\n"
+        f"_Available networks: {networks_str}_\n\n"
+        "Type 'all' for all balances, or a network name (e.g., 'Ethereum', 'BSC')"
+    )
 
     keyboard = [
-        [InlineKeyboardButton(
-            "\U0001F4CA Check All Balances",
-            callback_data="balance_all"
-        )]
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
     ]
 
-    for key, info in NETWORKS.items():
-        keyboard.append([
-            InlineKeyboardButton(
-                f"{info['icon']} {info['name']}",
-                callback_data=f"balance_{key}"
-            )
-        ])
-
-    keyboard.append([InlineKeyboardButton(
-        "\U0001F4B5 \u2501\u2501 TOKENS \u2501\u2501 \U0001F4B5",
-        callback_data="ignore"
-    )])
-
-    for token_key, token_info in TOKENS.items():
-        if not token_info.get("networks", {}).get(
-            list(token_info.get("networks", {}).keys())[0], {}
-        ).get("native", False):
-            keyboard.append([
-                InlineKeyboardButton(
-                    f"{token_info['icon']} {token_info['symbol']}",
-                    callback_data=f"token_balance_{token_key}"
-                )
-            ])
-
-    keyboard.append([
-        InlineKeyboardButton("\U0001F3E0 Main Menu", callback_data="main_menu")
-    ])
-
-    await query.edit_message_text(
-        "\U0001F4CA *Check Balances*\n\n"
-        "Select a network or token:",
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("balance"), "rb"),
+        caption=text,
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    context.user_data["balance_msg_id"] = msg.message_id
+
+    return BALANCE_NETWORK
+
+
+async def receive_balance_network(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive and parse network from user's input for balance check."""
+    text = update.message.text.strip().lower()
+    chat_id = update.message.chat_id
+    user_id = update.effective_user.id
+
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if "balance_msg_id" in context.user_data:
+        try:
+            await context.bot.delete_message(chat_id, context.user_data["balance_msg_id"])
+        except Exception:
+            pass
+
+    if text == "all":
+        return await do_check_balance_all(update, context, chat_id, user_id)
+
+    network = detect_network_from_text(text)
+
+    if not network:
+        network_names = [f"{info['name']} ({key})" for key, info in NETWORKS.items()]
+        networks_str = ", ".join(network_names)
+        
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("balance"), "rb"),
+            caption=(
+                "\u26a0\ufe0f *Network Not Recognized*\n\n"
+                f"I couldn't understand which network you want.\n\n"
+                f"_Available networks: {networks_str}_\n\n"
+                "Type 'all' for all balances, or a network name (e.g., 'Ethereum', 'BSC')"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+        )
+        context.user_data["balance_msg_id"] = msg.message_id
+        return BALANCE_NETWORK
+
+    return await do_check_balance_network(update, context, chat_id, user_id, network)
+
+
+async def do_check_balance_all(update, context, chat_id: int, user_id: int):
+    """Check all balances using AI conversational flow."""
+    wallets = db.get_all_wallets(user_id)
+    if not wallets:
+        keyboard = [[InlineKeyboardButton("Home", callback_data="main_menu")]]
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("balance"), "rb"),
+            caption="*No Wallets*\nGenerate a wallet first.",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return ConversationHandler.END
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("balance"), "rb"),
+        caption="*Fetching all balances...*",
+        parse_mode="Markdown"
+    )
+
+    text = "*Your Balances*\n\n"
+    
+    text += "*On-Chain:*\n"
+    for wallet in wallets:
+        net = wallet["network"]
+        info = NETWORKS[net]
+        balance_info = await BalanceChecker.get_balance(net, wallet["address"])
+        balance_str = balance_info.get("balance", "Error")
+        symbol = balance_info.get("symbol", info["symbol"])
+        text += f"{info['icon']} {info['name']}: `{balance_str} {symbol}`\n"
+    
+    internal_balances = db.get_all_internal_balances(user_id)
+    if internal_balances:
+        text += "\n*Internal Ledger:*\n"
+        for asset, balance in internal_balances.items():
+            if balance > Decimal("0"):
+                text += f"\U0001F4B0 {asset}: `{balance:.6f}`\n"
+
+    keyboard = [
+        [InlineKeyboardButton("Check Another", callback_data="menu_balance")],
+        [InlineKeyboardButton("Home", callback_data="main_menu")]
+    ]
+
+    await msg.edit_caption(
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    return ConversationHandler.END
+
+
+async def do_check_balance_network(update, context, chat_id: int, user_id: int, network: str):
+    """Check balance for a specific network using AI conversational flow."""
+    wallet = db.get_wallet(user_id, network)
+    info = NETWORKS[network]
+
+    if not wallet:
+        keyboard = [
+            [InlineKeyboardButton(f"Generate {info['name']} Wallet", callback_data=f"gen_{network}")],
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
+        ]
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("balance"), "rb"),
+            caption=f"*No {info['name']} Wallet*\nGenerate one first.",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return ConversationHandler.END
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("balance"), "rb"),
+        caption=f"*Fetching {info['name']} balances...*",
+        parse_mode="Markdown"
+    )
+
+    balance_info = await BalanceChecker.get_balance(network, wallet["address"])
+    native_balance = balance_info.get("balance", "Error")
+    native_symbol = balance_info.get("symbol", info["symbol"])
+
+    text = f"*{info['name']} Balances*\n\n"
+    text += f"*On-Chain:*\n"
+    text += f"{info['icon']} Native: `{native_balance} {native_symbol}`\n"
+
+    for token_key, token_info in TOKENS.items():
+        if network in token_info.get("networks", {}):
+            net_info = token_info["networks"][network]
+            if net_info.get("native"):
+                continue
+            try:
+                result = await BalanceChecker.get_token_balance(
+                    token_key, network, wallet["address"]
+                )
+                if result and "balance" in result and not result.get("error"):
+                    bal_str = result["balance"]
+                    text += f"\U0001F4B5 {token_info['symbol']}: `{bal_str}`\n"
+            except Exception:
+                pass
+
+    ledger_asset = get_ledger_asset(network)
+    internal_native = db.get_internal_balance(user_id, ledger_asset)
+    
+    text += f"\n*Internal Ledger:*\n"
+    text += f"\U0001F4B0 {ledger_asset}: `{internal_native:.6f}`\n"
+    
+    for token_key in ["USDT", "USDC"]:
+        token_info = TOKENS.get(token_key, {})
+        if network in token_info.get("networks", {}):
+            net_info = token_info["networks"][network]
+            if not net_info.get("native"):
+                token_ledger_asset = get_ledger_asset(network, token_key)
+                internal_token = db.get_internal_balance(user_id, token_ledger_asset)
+                text += f"\U0001F4B0 {token_ledger_asset}: `{internal_token:.6f}`\n"
+
+    text += f"\n*Address:*\n`{wallet['address']}`"
+
+    keyboard = [
+        [
+            InlineKeyboardButton("Check Another", callback_data="menu_balance"),
+            InlineKeyboardButton("Withdraw", callback_data=f"withdraw_{network}")
+        ],
+        [InlineKeyboardButton("Home", callback_data="main_menu")]
+    ]
+
+    await msg.edit_caption(
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    return ConversationHandler.END
 
 
 async def check_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_callback_auth(update):
         return
     query = update.callback_query
-    await query.answer("Fetching balances...")
+    await query.answer("Fetching...")
 
     network = query.data.split("_")[1]
     user_id = query.from_user.id
@@ -1930,49 +4629,43 @@ async def check_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if network == "all":
         wallets = db.get_all_wallets(user_id)
         if not wallets:
-            await query.edit_message_text(
-                "\u26a0\ufe0f *No Wallets Found*\n\n"
-                "Generate a wallet first to check balances.",
-                parse_mode="Markdown",
-                reply_markup=get_back_button("menu_balance")
+            await edit_message_with_banner(
+                query, "balance", "*No Wallets*\nGenerate a wallet first.",
+                get_back_button("menu_balance")
             )
             return
 
-        await query.edit_message_text(
-            "\u23f3 *Fetching all balances...*",
-            parse_mode="Markdown"
+        await edit_message_with_banner(
+            query, "balance", "*Fetching all balances...*", None
         )
 
-        text = "\U0001F4CA *Your Balances*\n\n"
+        text = "*Your Balances*\n\n"
+        
+        # Show on-chain native balances
+        text += "*On-Chain:*\n"
         for wallet in wallets:
             net = wallet["network"]
             info = NETWORKS[net]
-            balance_info = await BalanceChecker.get_balance(
-                net, wallet["address"]
-            )
+            balance_info = await BalanceChecker.get_balance(net, wallet["address"])
             balance_str = balance_info.get("balance", "Error")
             symbol = balance_info.get("symbol", info["symbol"])
-            text += (
-                f"{info['icon']} *{info['name']}*\n"
-                f"   `{balance_str} {symbol}`\n"
-                f"   `{format_address(wallet['address'])}`\n\n"
-            )
+            text += f"{info['icon']} {info['name']}: `{balance_str} {symbol}`\n"
+        
+        # Show internal ledger balances (including USDT/USDC)
+        internal_balances = db.get_all_internal_balances(user_id)
+        if internal_balances:
+            text += "\n*Internal Ledger:*\n"
+            for asset, balance in internal_balances.items():
+                if balance > Decimal("0"):
+                    text += f"\U0001F4B0 {asset}: `{balance:.6f}`\n"
 
         keyboard = [
-            [InlineKeyboardButton(
-                "\U0001F504 Refresh",
-                callback_data="balance_all"
-            )],
-            [InlineKeyboardButton(
-                "\U0001F3E0 Main Menu",
-                callback_data="main_menu"
-            )]
+            [InlineKeyboardButton("Refresh", callback_data="balance_all")],
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
         ]
 
-        await query.edit_message_text(
-            text,
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+        await edit_message_with_banner(
+            query, "balance", text, InlineKeyboardMarkup(keyboard)
         )
     else:
         wallet = db.get_wallet(user_id, network)
@@ -1981,39 +4674,27 @@ async def check_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not wallet:
             keyboard = [
                 [InlineKeyboardButton(
-                    f"\u2795 Generate {info['name']} Wallet",
-                    callback_data=f"gen_{network}"
+                    f"Generate {info['name']} Wallet", callback_data=f"gen_{network}"
                 )],
-                [InlineKeyboardButton(
-                    "\U0001F519 Back",
-                    callback_data="menu_balance"
-                )]
+                [InlineKeyboardButton("Back", callback_data="menu_balance")]
             ]
-            await query.edit_message_text(
-                f"\u26a0\ufe0f *No {info['name']} Wallet*\n\n"
-                f"Generate a wallet first to check balance.",
-                parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup(keyboard)
+            await edit_message_with_banner(
+                query, "balance", f"*No {info['name']} Wallet*\nGenerate one first.",
+                InlineKeyboardMarkup(keyboard)
             )
             return
 
-        await query.edit_message_text(
-            f"\u23f3 *Fetching {info['name']} balances...*",
-            parse_mode="Markdown"
+        await edit_message_with_banner(
+            query, "balance", f"*Fetching {info['name']} balances...*", None
         )
 
-        balance_info = await BalanceChecker.get_balance(
-            network, wallet["address"]
-        )
+        balance_info = await BalanceChecker.get_balance(network, wallet["address"])
         native_balance = balance_info.get("balance", "Error")
         native_symbol = balance_info.get("symbol", info["symbol"])
 
-        divider = "\u2501" * 24
-        text = (
-            f"{info['icon']} *{info['name']} Balances*\n"
-            f"{divider}\n\n"
-            f"\U0001F4B0 *Native:* `{native_balance} {native_symbol}`\n"
-        )
+        text = f"*{info['name']} Balances*\n\n"
+        text += f"*On-Chain:*\n"
+        text += f"{info['icon']} Native: `{native_balance} {native_symbol}`\n"
 
         for token_key, token_info in TOKENS.items():
             if network in token_info.get("networks", {}):
@@ -2026,43 +4707,40 @@ async def check_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     if result and "balance" in result and not result.get("error"):
                         bal_str = result["balance"]
-                        if bal_str and float(bal_str) > 0:
-                            text += (
-                                f"{token_info['icon']} *{token_info['symbol']}:* "
-                                f"`{bal_str} {token_info['symbol']}`\n"
-                            )
+                        text += f"\U0001F4B5 {token_info['symbol']}: `{bal_str}`\n"
                 except Exception:
                     pass
 
-        text += (
-            f"\n\U0001F4CD *Address:*\n`{wallet['address']}`"
-        )
+        # Show internal ledger balances for this network
+        ledger_asset = get_ledger_asset(network)
+        internal_native = db.get_internal_balance(user_id, ledger_asset)
+        
+        text += f"\n*Internal Ledger:*\n"
+        text += f"\U0001F4B0 {ledger_asset}: `{internal_native:.6f}`\n"
+        
+        # Check for USDT/USDC internal balances on this network
+        for token_key in ["USDT", "USDC"]:
+            token_info = TOKENS.get(token_key, {})
+            if network in token_info.get("networks", {}):
+                net_info = token_info["networks"][network]
+                if not net_info.get("native"):
+                    token_ledger_asset = get_ledger_asset(network, token_key)
+                    internal_token = db.get_internal_balance(user_id, token_ledger_asset)
+                    text += f"\U0001F4B0 {token_ledger_asset}: `{internal_token:.6f}`\n"
+
+        text += f"\n*Address:*\n`{wallet['address']}`"
 
         keyboard = [
             [
-                InlineKeyboardButton(
-                    "\U0001F504 Refresh",
-                    callback_data=f"balance_{network}"
-                ),
-                InlineKeyboardButton(
-                    "\U0001F4E4 Withdraw",
-                    callback_data=f"withdraw_{network}"
-                )
+                InlineKeyboardButton("Refresh", callback_data=f"balance_{network}"),
+                InlineKeyboardButton("Withdraw", callback_data=f"withdraw_{network}")
             ],
-            [InlineKeyboardButton(
-                "\U0001F519 Back",
-                callback_data="menu_balance"
-            )],
-            [InlineKeyboardButton(
-                "\U0001F3E0 Main Menu",
-                callback_data="main_menu"
-            )]
+            [InlineKeyboardButton("Back", callback_data="menu_balance")],
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
         ]
 
-        await query.edit_message_text(
-            text,
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+        await edit_message_with_banner(
+            query, "balance", text, InlineKeyboardMarkup(keyboard)
         )
 
 
@@ -2074,17 +4752,263 @@ async def show_withdraw_menu(
         return
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
+
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
 
     text = (
-        "\U0001F4E4 *Withdraw Funds*\n\n"
-        "Select a network to withdraw from:"
+        "\U0001F4E4 *Withdraw*\n\n"
+        "Which token would you like to withdraw?\n\n"
+        "Type the token name (e.g., `USDT`, `ETH`, `SOL`)\n\n"
+        "_Tap the button below to see all supported tokens_"
     )
 
-    await query.edit_message_text(
-        text,
+    keyboard = [
+        [InlineKeyboardButton("\U0001F4CB View Supported Tokens", callback_data="show_tokens_list_withdraw")],
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("withdraw"), "rb"),
+        caption=text,
         parse_mode="Markdown",
-        reply_markup=get_network_keyboard("withdraw")
+        reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    context.user_data["withdraw_msg_id"] = msg.message_id
+
+    return WITHDRAW_TOKEN
+
+
+async def show_tokens_list_popup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show a popup with all supported tokens."""
+    query = update.callback_query
+    await query.answer()
+    
+    tokens_list = ", ".join([f"{info.get('icon', '')} {symbol}" for symbol, info in TOKENS.items()])
+    popup_text = f"Supported: {tokens_list}"
+    
+    chat_id = query.message.chat_id
+    action = query.data.split("_")[-1]
+    
+    msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"\U0001F4CB *Supported Tokens*\n\n{popup_text}\n\n_Type the token name to continue_",
+        parse_mode="Markdown"
+    )
+    
+    if action == "withdraw":
+        return WITHDRAW_TOKEN
+    elif action == "deposit":
+        return DEPOSIT_TOKEN
+    return None
+
+
+async def receive_withdraw_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive and parse token from user's natural language input."""
+    text = update.message.text.strip()
+    chat_id = update.message.chat_id
+    user_id = update.effective_user.id
+
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if "withdraw_msg_id" in context.user_data:
+        try:
+            await context.bot.delete_message(chat_id, context.user_data["withdraw_msg_id"])
+        except Exception:
+            pass
+
+    token = detect_token_from_text(text)
+
+    if not token:
+        available_tokens = ", ".join(TOKENS.keys())
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("withdraw"), "rb"),
+            caption=(
+                "\u26a0\ufe0f *Token Not Recognized*\n\n"
+                f"I couldn't understand which token you want to withdraw.\n\n"
+                f"_Available tokens: {available_tokens}_\n\n"
+                "Please try again (e.g., 'USDT', 'ETH', 'solana')"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+        )
+        context.user_data["withdraw_msg_id"] = msg.message_id
+        return WITHDRAW_TOKEN
+
+    context.user_data["withdraw_token"] = token
+    token_info = TOKENS.get(token, {})
+    available_networks = get_available_networks_for_token(token)
+
+    if len(available_networks) == 1:
+        context.user_data["withdraw_network"] = available_networks[0]
+        return await ask_withdraw_confirmation(update, context, chat_id)
+
+    network_names = [f"{NETWORKS.get(n, {}).get('name', n)} ({n})" for n in available_networks]
+    networks_str = ", ".join(network_names)
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("withdraw"), "rb"),
+        caption=(
+            f"\U0001F4E4 *Withdraw {token}*\n\n"
+            f"Which network would you like to use?\n\n"
+            f"_Available networks: {networks_str}_\n\n"
+            "Just type the network name (e.g., 'Polygon', 'BSC', 'Ethereum')"
+        ),
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+    )
+    context.user_data["withdraw_msg_id"] = msg.message_id
+
+    return WITHDRAW_NETWORK
+
+
+async def receive_withdraw_network(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive and parse network from user's natural language input."""
+    text = update.message.text.strip()
+    chat_id = update.message.chat_id
+
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if "withdraw_msg_id" in context.user_data:
+        try:
+            await context.bot.delete_message(chat_id, context.user_data["withdraw_msg_id"])
+        except Exception:
+            pass
+
+    token = context.user_data.get("withdraw_token")
+    available_networks = get_available_networks_for_token(token)
+
+    network = detect_network_from_text(text)
+
+    if not network or network not in available_networks:
+        network_names = [f"{NETWORKS.get(n, {}).get('name', n)} ({n})" for n in available_networks]
+        networks_str = ", ".join(network_names)
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("withdraw"), "rb"),
+            caption=(
+                f"\u26a0\ufe0f *Network Not Recognized*\n\n"
+                f"I couldn't understand which network you want to use for {token}.\n\n"
+                f"_Available networks: {networks_str}_\n\n"
+                "Please try again (e.g., 'Polygon', 'BSC', 'Ethereum')"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+        )
+        context.user_data["withdraw_msg_id"] = msg.message_id
+        return WITHDRAW_NETWORK
+
+    context.user_data["withdraw_network"] = network
+    return await ask_withdraw_confirmation(update, context, chat_id)
+
+
+async def ask_withdraw_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    """Ask user to confirm their token and network selection."""
+    token = context.user_data.get("withdraw_token")
+    network = context.user_data.get("withdraw_network")
+
+    token_info = TOKENS.get(token, {})
+    network_info = NETWORKS.get(network, {})
+
+    keyboard = [
+        [
+            InlineKeyboardButton("\u2705 Yes, proceed", callback_data="confirm_withdraw_selection"),
+            InlineKeyboardButton("\u274c No, restart", callback_data="menu_withdraw")
+        ]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("withdraw"), "rb"),
+        caption=(
+            f"\U0001F4E4 *Confirm Withdrawal*\n\n"
+            f"{token_info.get('icon', '')} *Token:* {token_info.get('name', token)} ({token})\n"
+            f"{network_info.get('icon', '')} *Network:* {network_info.get('name', network)}\n\n"
+            "Is this correct?"
+        ),
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["withdraw_msg_id"] = msg.message_id
+
+    return WITHDRAW_CONFIRM_SELECTION
+
+
+async def confirm_withdraw_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User confirmed their token/network selection, proceed to amount entry."""
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.message.chat_id
+    user_id = query.from_user.id
+
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    token = context.user_data.get("withdraw_token")
+    network = context.user_data.get("withdraw_network")
+
+    token_info = TOKENS.get(token, {})
+    network_info = NETWORKS.get(network, {})
+    
+    # Set the token contract address for non-native tokens
+    token_network_info = token_info.get("networks", {}).get(network, {})
+    if not token_info.get("native") and token_network_info.get("address"):
+        context.user_data["withdraw_token_address"] = token_network_info["address"]
+    else:
+        context.user_data["withdraw_token_address"] = None
+
+    wallet = db.get_wallet(user_id, network)
+    if not wallet:
+        keyboard = [
+            [InlineKeyboardButton(f"\u2795 Generate {network_info['name']} Wallet", callback_data=f"gen_{network}")],
+            [InlineKeyboardButton("\U0001F519 Back", callback_data="menu_withdraw")]
+        ]
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"\u26a0\ufe0f *No {network_info['name']} Wallet*\n\nGenerate a wallet first to withdraw.",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return ConversationHandler.END
+
+    ledger_asset = token if token in ["USDT", "USDC"] else get_ledger_asset(network)
+    internal_balance = db.get_internal_balance(user_id, ledger_asset)
+    balance_str = str(internal_balance)
+
+    context.user_data["withdraw_balance"] = balance_str
+
+    keyboard = [[InlineKeyboardButton("\u274c Cancel", callback_data="cancel_withdraw")]]
+
+    msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"\U0001F4E4 *Withdraw {token}*\n\n"
+            f"{token_info.get('icon', '')} *Token:* {token}\n"
+            f"{network_info.get('icon', '')} *Network:* {network_info.get('name', network)}\n"
+            f"\U0001F4B0 *Available:* `{balance_str} {token}`\n\n"
+            f"\U0001F4DD *Step 1/3:* Enter the amount to withdraw:\n\n"
+            f"_Reply with the amount (e.g., 0.1)_"
+        ),
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["withdraw_msg_id"] = msg.message_id
+
+    return WITHDRAW_AMOUNT
 
 
 async def start_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2092,6 +5016,13 @@ async def start_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
+
+    # Delete the old message first
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
 
     network = query.data.split("_")[1]
     user_id = query.from_user.id
@@ -2109,16 +5040,20 @@ async def start_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 callback_data="menu_withdraw"
             )]
         ]
-        await query.edit_message_text(
-            f"\u26a0\ufe0f *No {info['name']} Wallet*\n\n"
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"\u26a0\ufe0f *No {info['name']} Wallet*\n\n"
             f"Generate a wallet first to withdraw.",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard)
         )
         return ConversationHandler.END
 
-    balance_info = await BalanceChecker.get_balance(network, wallet["address"])
-    balance_str = balance_info.get("balance", "0")
+    # Use internal ledger balance instead of on-chain balance
+    # This allows cross-network withdrawals
+    ledger_asset = get_ledger_asset(network)
+    internal_balance = db.get_internal_balance(user_id, ledger_asset)
+    balance_str = str(internal_balance)
 
     context.user_data["withdraw_network"] = network
     context.user_data["withdraw_balance"] = balance_str
@@ -2130,8 +5065,9 @@ async def start_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )]
     ]
 
-    await query.edit_message_text(
-        f"\U0001F4E4 *Withdraw {info['symbol']}*\n\n"
+    msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"\U0001F4E4 *Withdraw {info['symbol']}*\n\n"
         f"{info['icon']} *Network:* {info['name']}\n"
         f"\U0001F4B0 *Available:* `{balance_str} {info['symbol']}`\n\n"
         f"\U0001F4DD *Step 1/3:* Enter the amount to withdraw:\n\n"
@@ -2139,7 +5075,123 @@ async def start_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    # Store the new message ID so we can delete it later
+    context.user_data["withdraw_msg_id"] = msg.message_id
 
+    return WITHDRAW_AMOUNT
+
+
+async def receive_withdraw_quick_network(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    """Handle network selection for quick withdraw with EVM address."""
+    user_input = update.message.text.strip().upper()
+    chat_id = update.message.chat_id
+    user_id = update.effective_user.id
+    
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    
+    prev_msg_id = context.user_data.get("withdraw_msg_id")
+    if prev_msg_id:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=prev_msg_id)
+        except Exception:
+            pass
+    
+    possible_networks = context.user_data.get("withdraw_possible_networks", [])
+    address = context.user_data.get("withdraw_address")
+    
+    network = detect_network_from_text(user_input)
+    if not network or network not in possible_networks:
+        networks_str = " / ".join(possible_networks)
+        text = (
+            "\U0001F4E4 *Quick Withdraw*\n\n"
+            f"\u274c Invalid network. Please type one of:\n`{networks_str}`"
+        )
+        keyboard = [[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]]
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("withdraw"), "rb"),
+            caption=text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        context.user_data["withdraw_msg_id"] = msg.message_id
+        return WITHDRAW_QUICK_NETWORK
+    
+    context.user_data["withdraw_network"] = network
+    balances = db.get_all_internal_balances(user_id)
+    usdt_balance = balances.get("USDT", Decimal("0"))
+    usdc_balance = balances.get("USDC", Decimal("0"))
+    
+    network_info = NETWORKS.get(network, {})
+    network_name = network_info.get("name", network)
+    native_token = network_info.get("native_token", network)
+    native_balance = balances.get(native_token, Decimal("0"))
+    
+    if usdt_balance > 0:
+        context.user_data["withdraw_token"] = "USDT"
+        token_info = TOKENS.get("USDT", {})
+        context.user_data["withdraw_contract"] = token_info.get("networks", {}).get(network, {}).get("address")
+        text = (
+            "\U0001F4E4 *Quick Withdraw USDT*\n\n"
+            f"\U0001F4CD To: `{address[:8]}...{address[-6:]}`\n"
+            f"\U0001F310 Network: *{network_name}*\n"
+            f"\U0001F4B0 Balance: `{usdt_balance:.4f} USDT`\n\n"
+            "Enter the amount to withdraw:"
+        )
+    elif usdc_balance > 0:
+        context.user_data["withdraw_token"] = "USDC"
+        token_info = TOKENS.get("USDC", {})
+        context.user_data["withdraw_contract"] = token_info.get("networks", {}).get(network, {}).get("address")
+        text = (
+            "\U0001F4E4 *Quick Withdraw USDC*\n\n"
+            f"\U0001F4CD To: `{address[:8]}...{address[-6:]}`\n"
+            f"\U0001F310 Network: *{network_name}*\n"
+            f"\U0001F4B0 Balance: `{usdc_balance:.4f} USDC`\n\n"
+            "Enter the amount to withdraw:"
+        )
+    elif native_balance > 0:
+        context.user_data["withdraw_token"] = native_token
+        context.user_data["withdraw_contract"] = None
+        text = (
+            f"\U0001F4E4 *Quick Withdraw {native_token}*\n\n"
+            f"\U0001F4CD To: `{address[:8]}...{address[-6:]}`\n"
+            f"\U0001F310 Network: *{network_name}*\n"
+            f"\U0001F4B0 Balance: `{native_balance:.6f} {native_token}`\n\n"
+            "Enter the amount to withdraw:"
+        )
+    else:
+        text = (
+            "\U0001F4E4 *Quick Withdraw*\n\n"
+            f"\U0001F4CD To: `{address[:8]}...{address[-6:]}`\n"
+            f"\U0001F310 Network: *{network_name}*\n\n"
+            "\u274c No balance available on this network.\n"
+            "Please deposit funds first."
+        )
+        keyboard = [[InlineKeyboardButton("\U0001F3E0 Home", callback_data="main_menu")]]
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("withdraw"), "rb"),
+            caption=text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return ConversationHandler.END
+    
+    keyboard = [[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]]
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("withdraw"), "rb"),
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["withdraw_msg_id"] = msg.message_id
     return WITHDRAW_AMOUNT
 
 
@@ -2148,23 +5200,42 @@ async def receive_withdraw_amount(
     context: ContextTypes.DEFAULT_TYPE
 ):
     amount = update.message.text.strip()
+    chat_id = update.message.chat_id  # Get chat_id before any deletions
+
+    # Delete the user's input message
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    # Delete the previous bot message if stored
+    prev_msg_id = context.user_data.get("withdraw_msg_id")
+    if prev_msg_id:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=prev_msg_id)
+        except Exception:
+            pass
 
     try:
         amount_decimal = Decimal(amount)
         if amount_decimal <= 0:
             raise ValueError("Amount must be positive")
     except Exception:
-        await update.message.reply_text(
-            "\u274c *Invalid Amount*\n\n"
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text="\u274c *Invalid Amount*\n\n"
             "Please enter a valid positive number.\n"
             "Example: `0.1` or `100`",
             parse_mode="Markdown"
         )
+        context.user_data["withdraw_msg_id"] = msg.message_id
         return WITHDRAW_AMOUNT
 
     context.user_data["withdraw_amount"] = amount
     network = context.user_data.get("withdraw_network")
     token = context.user_data.get("withdraw_token")
+    address = context.user_data.get("withdraw_address")
+    token_address = context.user_data.get("withdraw_contract") or context.user_data.get("withdraw_token_address")
     info = NETWORKS[network]
 
     if token:
@@ -2175,21 +5246,58 @@ async def receive_withdraw_amount(
         symbol = info["symbol"]
         icon = info["icon"]
 
-    keyboard = [
-        [InlineKeyboardButton(
-            "\u274c Cancel",
-            callback_data="cancel_withdraw"
-        )]
-    ]
+    if address:
+        user_id = update.effective_user.id
+        pending_withdrawals[user_id] = {
+            "network": network,
+            "amount": amount,
+            "address": address,
+            "token": token,
+            "token_address": token_address
+        }
+        
+        keyboard = [
+            [
+                InlineKeyboardButton(
+                    "\u2705 Confirm Withdrawal",
+                    callback_data="exec_withdraw"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "\u274c Cancel",
+                    callback_data="cancel_withdraw"
+                )
+            ]
+        ]
+        
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"\U0001F4E4 *Withdrawal Confirmation*\n\n"
+            f"Please review and confirm:\n\n"
+            f"{'='*30}\n"
+            f"{info['icon']} *Network:* {info['name']}\n"
+            f"{icon} *Asset:* {symbol}\n"
+            f"\U0001F4B0 *Amount:* `{amount} {symbol}`\n"
+            f"\U0001F4CD *To:*\n`{address}`\n"
+            f"{'='*30}\n\n"
+            f"\u26a0\ufe0f *Warning:* This action cannot be undone!\n"
+            f"Please verify the address carefully.",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        context.user_data["withdraw_msg_id"] = msg.message_id
+        return WITHDRAW_CONFIRM
 
-    await update.message.reply_text(
-        f"{icon} *Withdraw {symbol}*\n\n"
+    msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"{icon} *Withdraw {symbol}*\n\n"
         f"\U0001F4B0 *Amount:* `{amount} {symbol}`\n\n"
         f"\U0001F4DD *Step 2/3:* Enter the destination address:\n\n"
         f"_Reply with the {info['name']} address_",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        parse_mode="Markdown"
     )
+    context.user_data["withdraw_msg_id"] = msg.message_id
 
     return WITHDRAW_ADDRESS
 
@@ -2199,35 +5307,56 @@ async def receive_withdraw_address(
     context: ContextTypes.DEFAULT_TYPE
 ):
     address = update.message.text.strip()
+    chat_id = update.message.chat_id  # Get chat_id before any deletions
     network = context.user_data.get("withdraw_network")
     amount = context.user_data.get("withdraw_amount")
     token = context.user_data.get("withdraw_token")
     token_address = context.user_data.get("withdraw_token_address")
     info = NETWORKS[network]
 
+    # Delete the user's input message
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    # Delete the previous bot message if stored
+    prev_msg_id = context.user_data.get("withdraw_msg_id")
+    if prev_msg_id:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=prev_msg_id)
+        except Exception:
+            pass
+
     if info["type"] == "evm":
         if not address.startswith("0x") or len(address) != 42:
-            await update.message.reply_text(
-                "\u274c *Invalid Address*\n\n"
+            msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text="\u274c *Invalid Address*\n\n"
                 "Please enter a valid EVM address starting with `0x`",
                 parse_mode="Markdown"
             )
+            context.user_data["withdraw_msg_id"] = msg.message_id
             return WITHDRAW_ADDRESS
     elif info["type"] == "solana":
         if len(address) < 32 or len(address) > 44:
-            await update.message.reply_text(
-                "\u274c *Invalid Address*\n\n"
+            msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text="\u274c *Invalid Address*\n\n"
                 "Please enter a valid Solana address",
                 parse_mode="Markdown"
             )
+            context.user_data["withdraw_msg_id"] = msg.message_id
             return WITHDRAW_ADDRESS
     elif info["type"] == "tron":
         if not address.startswith("T") or len(address) != 34:
-            await update.message.reply_text(
-                "\u274c *Invalid Address*\n\n"
+            msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text="\u274c *Invalid Address*\n\n"
                 "Please enter a valid Tron address starting with `T`",
                 parse_mode="Markdown"
             )
+            context.user_data["withdraw_msg_id"] = msg.message_id
             return WITHDRAW_ADDRESS
 
     context.user_data["withdraw_address"] = address
@@ -2264,8 +5393,9 @@ async def receive_withdraw_address(
         ]
     ]
 
-    await update.message.reply_text(
-        f"\U0001F4E4 *Withdrawal Confirmation*\n\n"
+    msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"\U0001F4E4 *Withdrawal Confirmation*\n\n"
         f"\U0001F4DD *Step 3/3:* Please review and confirm:\n\n"
         f"{'='*30}\n"
         f"{info['icon']} *Network:* {info['name']}\n"
@@ -2278,6 +5408,7 @@ async def receive_withdraw_address(
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    context.user_data["withdraw_msg_id"] = msg.message_id
 
     return WITHDRAW_CONFIRM
 
@@ -2288,6 +5419,8 @@ async def execute_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user_id = query.from_user.id
     withdrawal = pending_withdrawals.get(user_id)
+    if withdrawal:
+        logger.info(f"User {user_id} withdrawing {withdrawal.get('amount')} {withdrawal.get('token') or withdrawal.get('network')} to {withdrawal.get('address')[:10]}...")
 
     if not withdrawal:
         await query.edit_message_text(
@@ -2337,21 +5470,129 @@ async def execute_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
             result = await WithdrawalHandler.withdraw_evm(
                 network, private_key, address, amount, token_address
             )
+        elif token_address and info["type"] == "solana":
+            result = await WithdrawalHandler.withdraw_solana_token(
+                private_key, address, amount, token_address, decimals=6
+            )
+        elif token_address and info["type"] == "tron":
+            result = await WithdrawalHandler.withdraw_tron_token(
+                private_key, address, amount, token_address, decimals=6
+            )
         else:
             result = await WithdrawalHandler.withdraw(
                 network, private_key, address, amount
             )
 
         if result.get("success"):
+            tx_hash = result.get("tx_hash")
+            explorer_url = result.get("explorer_url")
+            
+            # Show transaction submitted message with pending status
+            pending_keyboard = [
+                [InlineKeyboardButton(
+                    "\U0001F310 View Transaction",
+                    url=explorer_url
+                )]
+            ]
+            
+            max_seconds = 60
+            
+            await query.edit_message_text(
+                f"\U0001F4E4 *Transaction Submitted*\n\n"
+                f"{info['icon']} *Network:* {info['name']}\n"
+                f"{icon} *Asset:* {symbol}\n"
+                f"\U0001F4B0 *Amount:* `{amount} {symbol}`\n"
+                f"\U0001F4CD *To:* `{format_address(address)}`\n\n"
+                f"\U0001F4DD *TX Hash:*\n`{tx_hash}`\n\n"
+                f"\u23f3 *Blockchain Confirmation:* `0/{max_seconds}`",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(pending_keyboard)
+            )
+            
+            confirmed = False
+            max_attempts = 30
+            attempt = 0
+            
+            while not confirmed and attempt < max_attempts:
+                attempt += 1
+                await asyncio.sleep(2)
+                
+                try:
+                    if info["type"] == "evm":
+                        w3 = get_web3_with_retry(network)
+                        receipt = w3.eth.get_transaction_receipt(tx_hash)
+                        if receipt:
+                            confirmed = receipt.status == 1
+                            if not confirmed:
+                                # Transaction failed on chain
+                                await query.edit_message_text(
+                                    f"\u274c *Transaction Failed*\n\n"
+                                    f"The transaction was rejected by the blockchain.\n\n"
+                                    f"\U0001F4DD *TX Hash:*\n`{tx_hash}`",
+                                    parse_mode="Markdown",
+                                    reply_markup=InlineKeyboardMarkup(pending_keyboard)
+                                )
+                                return ConversationHandler.END
+                    elif info["type"] == "solana":
+                        import aiohttp
+                        async with aiohttp.ClientSession() as session:
+                            payload = {
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "getSignatureStatuses",
+                                "params": [[tx_hash], {"searchTransactionHistory": True}]
+                            }
+                            async with session.post(NETWORKS["SOLANA"]["rpc"][0], json=payload) as resp:
+                                data = await resp.json()
+                                if data.get("result", {}).get("value", [None])[0]:
+                                    status = data["result"]["value"][0]
+                                    if status.get("confirmationStatus") in ["confirmed", "finalized"]:
+                                        confirmed = True
+                    elif info["type"] == "tron":
+                        from tronpy import Tron
+                        client = Tron(network="mainnet")
+                        tx_info = client.get_transaction_info(tx_hash)
+                        if tx_info and tx_info.get("receipt"):
+                            confirmed = True
+                    else:
+                        # For other networks, assume confirmed after submission
+                        confirmed = True
+                        
+                    elapsed_seconds = attempt * 2
+                    if not confirmed and attempt % 3 == 0:
+                        await query.edit_message_text(
+                            f"\U0001F4E4 *Transaction Submitted*\n\n"
+                            f"{info['icon']} *Network:* {info['name']}\n"
+                            f"{icon} *Asset:* {symbol}\n"
+                            f"\U0001F4B0 *Amount:* `{amount} {symbol}`\n"
+                            f"\U0001F4CD *To:* `{format_address(address)}`\n\n"
+                            f"\U0001F4DD *TX Hash:*\n`{tx_hash}`\n\n"
+                            f"\u23f3 *Blockchain Confirmation:* `{elapsed_seconds}/{max_seconds}`",
+                            parse_mode="Markdown",
+                            reply_markup=InlineKeyboardMarkup(pending_keyboard)
+                        )
+                except Exception as e:
+                    logger.warning(f"Error checking tx confirmation: {e}")
+                    continue
+            
+            # Log transaction and debit balance
             db.log_transaction(
                 user_id, network, "withdraw", amount,
-                result.get("tx_hash"), address, None, "completed"
+                tx_hash, address, None, "completed"
             )
+            
+            # Debit the internal balance after successful withdrawal
+            if token:
+                ledger_asset = token
+            else:
+                ledger_asset = get_ledger_asset(network)
+            withdraw_amount = Decimal(amount)
+            db.debit_balance(user_id, ledger_asset, withdraw_amount, "withdraw", network, tx_hash)
 
             keyboard = [
                 [InlineKeyboardButton(
                     "\U0001F310 View Transaction",
-                    url=result.get("explorer_url")
+                    url=explorer_url
                 )],
                 [InlineKeyboardButton(
                     "\U0001F4CA Check Balance",
@@ -2363,16 +5604,31 @@ async def execute_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )]
             ]
 
-            await query.edit_message_text(
-                f"\u2705 *Withdrawal Successful!*\n\n"
-                f"{info['icon']} *Network:* {info['name']}\n"
-                f"{icon} *Asset:* {symbol}\n"
-                f"\U0001F4B0 *Amount:* `{amount} {symbol}`\n"
-                f"\U0001F4CD *To:* `{format_address(address)}`\n\n"
-                f"\U0001F4DD *TX Hash:*\n`{result.get('tx_hash')}`",
-                parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup(keyboard)
-            )
+            if confirmed:
+                await query.edit_message_text(
+                    f"\u2705 *Withdrawal Successful!*\n\n"
+                    f"{info['icon']} *Network:* {info['name']}\n"
+                    f"{icon} *Asset:* {symbol}\n"
+                    f"\U0001F4B0 *Amount:* `{amount} {symbol}`\n"
+                    f"\U0001F4CD *To:* `{format_address(address)}`\n\n"
+                    f"\U0001F4DD *TX Hash:*\n`{tx_hash}`\n\n"
+                    f"\u2705 *Status:* Confirmed on blockchain",
+                    parse_mode="Markdown",
+                    reply_markup=InlineKeyboardMarkup(keyboard)
+                )
+            else:
+                # Timeout - show success but note confirmation pending
+                await query.edit_message_text(
+                    f"\u2705 *Withdrawal Submitted*\n\n"
+                    f"{info['icon']} *Network:* {info['name']}\n"
+                    f"{icon} *Asset:* {symbol}\n"
+                    f"\U0001F4B0 *Amount:* `{amount} {symbol}`\n"
+                    f"\U0001F4CD *To:* `{format_address(address)}`\n\n"
+                    f"\U0001F4DD *TX Hash:*\n`{tx_hash}`\n\n"
+                    f"\u23f3 *Status:* Confirmation pending (check explorer)",
+                    parse_mode="Markdown",
+                    reply_markup=InlineKeyboardMarkup(keyboard)
+                )
         else:
             db.log_transaction(
                 user_id, network, "withdraw", amount,
@@ -2413,10 +5669,8 @@ async def cancel_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     context.user_data.clear()
 
-    await query.edit_message_text(
-        "\u274c *Withdrawal Cancelled*",
-        parse_mode="Markdown",
-        reply_markup=get_back_button("main_menu")
+    await edit_message_with_banner(
+        query, "withdraw", "*Withdrawal Cancelled*", get_back_button("main_menu")
     )
 
     return ConversationHandler.END
@@ -2434,9 +5688,10 @@ async def show_explorer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     info = NETWORKS[network]
 
     if not wallet:
-        await query.edit_message_text(
-            f"\u26a0\ufe0f No wallet found for {info['name']}",
-            reply_markup=get_back_button("menu_wallets")
+        await edit_message_with_banner(
+            query, "wallet",
+            f"*No wallet found for {info['name']}*",
+            get_back_button("menu_wallets")
         )
         return
 
@@ -2448,22 +5703,17 @@ async def show_explorer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         explorer_url = f"{info['explorer']}/address/{wallet['address']}"
 
     keyboard = [
-        [InlineKeyboardButton(
-            "\U0001F310 Open Explorer",
-            url=explorer_url
-        )],
-        [InlineKeyboardButton(
-            "\U0001F519 Back",
-            callback_data=f"wallet_{network}"
-        )]
+        [InlineKeyboardButton("Open Explorer", url=explorer_url)],
+        [InlineKeyboardButton("Back", callback_data=f"wallet_{network}")]
     ]
 
-    await query.edit_message_text(
-        f"{info['icon']} *{info['name']} Explorer*\n\n"
-        f"\U0001F4CD *Address:*\n`{wallet['address']}`\n\n"
-        f"Tap the button below to view on explorer:",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+    text = (
+        f"*{info['name']} Explorer*\n\n"
+        f"*Address:*\n`{wallet['address']}`\n\n"
+        f"Tap the button below to view on explorer:"
+    )
+    await edit_message_with_banner(
+        query, "wallet", text, InlineKeyboardMarkup(keyboard)
     )
 
 
@@ -2473,40 +5723,630 @@ async def show_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
-    divider = "\u2501" * 24
     help_text = (
-        f"\U0001F4D6 *Help & Guide*\n"
-        f"{divider}\n\n"
-        f"\U0001F4B0 *My Wallets*\n"
-        f"    View and manage your wallets\n\n"
-        f"\U0001F4E5 *Deposit*\n"
-        f"    Get deposit addresses\n\n"
-        f"\U0001F4CA *Balances*\n"
-        f"    Check wallet balances\n\n"
-        f"\U0001F4E4 *Withdraw*\n"
-        f"    Send funds externally\n\n"
-        f"\u2795 *Generate*\n"
-        f"    Create new wallets\n\n"
-        f"{divider}\n"
-        f"\U0001F310 *Networks*\n"
+        "\U0001F4D6 *VM DEPO BOT 2.0 - Help Center*\n\n"
+        "\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\n\n"
+        "\U0001F3E0 *Navigation*\n"
+        "`/start` or `/menu`\n"
+        "_Open the main menu dashboard_\n\n"
+        "\U0001F4B0 *Balance & Wallets*\n"
+        "`/balance`\n"
+        "_Check your balances across all networks_\n\n"
+        "`/wallets`\n"
+        "_View and manage your wallet addresses_\n\n"
+        "`/tokens`\n"
+        "_View detailed token balances by network_\n\n"
+        "\U0001F4E5 *Deposits*\n"
+        "`/deposit`\n"
+        "_Get deposit address for any token/network_\n\n"
+        "`/send TOKEN NETWORK`\n"
+        "_Quick deposit address (e.g., `/send USDT BSC`)_\n\n"
+        "\U0001F4E4 *Withdrawals*\n"
+        "`/withdraw`\n"
+        "_Withdraw funds to external wallet_\n\n"
+        "\U0001F504 *Convert*\n"
+        "`/convert`\n"
+        "_Convert between supported assets_\n\n"
+        "\U0001F511 *Wallet Generation*\n"
+        "`/generate`\n"
+        "_Generate new wallet for any network_\n\n"
+        "\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\U00002501\n"
+        "_Securely Made By Venom_"
     )
 
-    for key, info in NETWORKS.items():
-        help_text += f"    {info['icon']} {info['name']} ({info['symbol']})\n"
-
-    help_text += (
-        f"\n{divider}\n"
-        f"\U0001F512 *Security*\n"
-        f"    \U0001F7E2 AES-256 Encryption\n"
-        f"    \U0001F7E2 Secure Key Storage\n"
-        f"    \U0001F7E2 Live Monitoring"
+    await edit_message_with_banner(
+        query, "help", help_text, get_back_button("main_menu")
     )
+
+
+CONVERTIBLE_ASSETS = ["ETH", "BNB", "MATIC", "SOL", "TRX", "LTC", "USDT", "USDC"]
+
+
+CONVERT_AMOUNT = 10
+
+
+async def show_convert_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.message.chat_id
+
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    user_id = query.from_user.id
+    balances = db.get_all_internal_balances(user_id)
+
+    assets_with_balance = [a for a in CONVERTIBLE_ASSETS if balances.get(a, Decimal("0")) > 0]
+
+    if not assets_with_balance:
+        keyboard = [
+            [InlineKeyboardButton("Deposit", callback_data="menu_deposit")],
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
+        ]
+        text = "*Convert*\n\nNo assets to convert.\nDeposit funds first."
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("convert"), "rb"),
+            caption=text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return ConversationHandler.END
+
+    balances_str = ", ".join([f"{a} ({balances.get(a, 0):.4f})" for a in assets_with_balance])
+
+    text = (
+        "\U0001F504 *Convert Assets*\n\n"
+        "Which asset would you like to convert FROM?\n\n"
+        f"_Your balances: {balances_str}_\n\n"
+        "Just type the asset name (e.g., 'ETH', 'USDT', 'BNB')"
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("convert"), "rb"),
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["convert_msg_id"] = msg.message_id
+    context.user_data["convert_balances"] = {a: str(balances.get(a, 0)) for a in assets_with_balance}
+
+    return CONVERT_FROM_ASSET
+
+
+async def receive_convert_from_asset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive and parse the 'from' asset from user's input for conversion."""
+    text = update.message.text.strip().upper()
+    chat_id = update.message.chat_id
+    user_id = update.effective_user.id
+
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if "convert_msg_id" in context.user_data:
+        try:
+            await context.bot.delete_message(chat_id, context.user_data["convert_msg_id"])
+        except Exception:
+            pass
+
+    balances = context.user_data.get("convert_balances", {})
+    
+    from_asset = None
+    if text in CONVERTIBLE_ASSETS:
+        from_asset = text
+    else:
+        text_lower = text.lower()
+        if text_lower in TOKEN_ALIASES:
+            potential = TOKEN_ALIASES[text_lower]
+            if potential in CONVERTIBLE_ASSETS:
+                from_asset = potential
+
+    if not from_asset or from_asset not in balances:
+        balances_str = ", ".join([f"{a} ({balances.get(a, '0')})" for a in balances.keys()])
+        
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("convert"), "rb"),
+            caption=(
+                "\u26a0\ufe0f *Asset Not Recognized*\n\n"
+                f"I couldn't understand which asset you want to convert.\n\n"
+                f"_Your balances: {balances_str}_\n\n"
+                "Please type a valid asset name (e.g., 'ETH', 'USDT', 'BNB')"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+        )
+        context.user_data["convert_msg_id"] = msg.message_id
+        return CONVERT_FROM_ASSET
+
+    context.user_data["convert_from"] = from_asset
+    balance = Decimal(balances.get(from_asset, "0"))
+
+    to_assets = [a for a in CONVERTIBLE_ASSETS if a != from_asset]
+    to_assets_str = ", ".join(to_assets)
+
+    text = (
+        f"\U0001F504 *Convert {from_asset}*\n\n"
+        f"Available: {balance:.6f} {from_asset}\n\n"
+        f"Which asset would you like to convert TO?\n\n"
+        f"_Available: {to_assets_str}_\n\n"
+        "Just type the asset name (e.g., 'USDT', 'ETH', 'BNB')"
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("convert"), "rb"),
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["convert_msg_id"] = msg.message_id
+
+    return CONVERT_TO_ASSET
+
+
+async def receive_convert_to_asset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive and parse the 'to' asset from user's input for conversion."""
+    text = update.message.text.strip().upper()
+    chat_id = update.message.chat_id
+    user_id = update.effective_user.id
+
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if "convert_msg_id" in context.user_data:
+        try:
+            await context.bot.delete_message(chat_id, context.user_data["convert_msg_id"])
+        except Exception:
+            pass
+
+    from_asset = context.user_data.get("convert_from")
+    
+    to_asset = None
+    if text in CONVERTIBLE_ASSETS and text != from_asset:
+        to_asset = text
+    else:
+        text_lower = text.lower()
+        if text_lower in TOKEN_ALIASES:
+            potential = TOKEN_ALIASES[text_lower]
+            if potential in CONVERTIBLE_ASSETS and potential != from_asset:
+                to_asset = potential
+
+    if not to_asset:
+        to_assets = [a for a in CONVERTIBLE_ASSETS if a != from_asset]
+        to_assets_str = ", ".join(to_assets)
+        
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("convert"), "rb"),
+            caption=(
+                "\u26a0\ufe0f *Asset Not Recognized*\n\n"
+                f"I couldn't understand which asset you want to convert to.\n\n"
+                f"_Available: {to_assets_str}_\n\n"
+                "Please type a valid asset name (e.g., 'USDT', 'ETH', 'BNB')"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+        )
+        context.user_data["convert_msg_id"] = msg.message_id
+        return CONVERT_TO_ASSET
+
+    context.user_data["convert_to"] = to_asset
+    
+    balances = context.user_data.get("convert_balances", {})
+    balance = Decimal(balances.get(from_asset, "0"))
+    context.user_data["convert_balance"] = str(balance)
+
+    rate = await PriceFetcher.get_conversion_rate(from_asset, to_asset)
+
+    text = (
+        f"\U0001F504 *Convert {from_asset} to {to_asset}*\n\n"
+        f"Available: {balance:.6f} {from_asset}\n"
+        f"Rate: 1 {from_asset} = {rate:.6f} {to_asset}\n\n"
+        f"Enter the amount of {from_asset} to convert:"
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("convert"), "rb"),
+        caption=text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["convert_msg_id"] = msg.message_id
+
+    return CONVERT_AMOUNT_AI
+
+
+async def receive_convert_amount_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive and process the conversion amount from user's input."""
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        return ConversationHandler.END
+
+    chat_id = update.message.chat_id
+    amount_str = update.message.text.strip()
+
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if "convert_msg_id" in context.user_data:
+        try:
+            await context.bot.delete_message(chat_id, context.user_data["convert_msg_id"])
+        except Exception:
+            pass
+
+    try:
+        amount = Decimal(amount_str)
+        if amount <= 0:
+            raise ValueError("Amount must be positive")
+    except Exception:
+        from_asset = context.user_data.get("convert_from")
+        to_asset = context.user_data.get("convert_to")
+        balance_str = context.user_data.get("convert_balance", "0")
+        
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("convert"), "rb"),
+            caption=(
+                f"\u26a0\ufe0f *Invalid Amount*\n\n"
+                f"Please enter a valid number.\n\n"
+                f"Available: {balance_str} {from_asset}"
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+        )
+        context.user_data["convert_msg_id"] = msg.message_id
+        return CONVERT_AMOUNT_AI
+
+    balance_str = context.user_data.get("convert_balance", "0")
+    try:
+        balance = Decimal(balance_str)
+    except Exception:
+        balance = Decimal("0")
+
+    from_asset = context.user_data.get("convert_from")
+    to_asset = context.user_data.get("convert_to")
+
+    if amount > balance:
+        msg = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=open(get_banner_path("convert"), "rb"),
+            caption=(
+                f"\u26a0\ufe0f *Insufficient Balance*\n\n"
+                f"You have {balance_str} {from_asset}.\n\n"
+                f"Please enter a smaller amount."
+            ),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u274c Cancel", callback_data="main_menu")]])
+        )
+        context.user_data["convert_msg_id"] = msg.message_id
+        return CONVERT_AMOUNT_AI
+
+    context.user_data["convert_amount"] = str(amount)
+
+    rate = await PriceFetcher.get_conversion_rate(from_asset, to_asset)
+    to_amount = amount * rate
+
+    keyboard = [
+        [
+            InlineKeyboardButton("Confirm", callback_data="confirm_convert_ai"),
+            InlineKeyboardButton("Cancel", callback_data="main_menu")
+        ]
+    ]
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("convert"), "rb"),
+        caption=(
+            f"\U0001F504 *Confirm Conversion*\n\n"
+            f"*From:* {amount:.6f} {from_asset}\n"
+            f"*To:* {to_amount:.6f} {to_asset}\n"
+            f"*Rate:* 1 {from_asset} = {rate:.6f} {to_asset}\n\n"
+            f"Confirm this conversion?"
+        ),
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["convert_msg_id"] = msg.message_id
+
+    return ConversationHandler.END
+
+
+async def confirm_convert_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Execute the conversion after confirmation."""
+    if not await check_callback_auth(update):
+        return
+    query = update.callback_query
+    await query.answer()
+
+    chat_id = query.message.chat_id
+    user_id = query.from_user.id
+
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    from_asset = context.user_data.get("convert_from")
+    to_asset = context.user_data.get("convert_to")
+    amount_str = context.user_data.get("convert_amount", "0")
+    amount = Decimal(amount_str)
+
+    msg = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=open(get_banner_path("convert"), "rb"),
+        caption=f"*Processing conversion...*",
+        parse_mode="Markdown"
+    )
+
+    try:
+        rate = await PriceFetcher.get_conversion_rate(from_asset, to_asset)
+        to_amount = amount * rate
+
+        success = db.convert_balance(user_id, from_asset, to_asset, amount, to_amount)
+
+        if success:
+            keyboard = [
+                [InlineKeyboardButton("Convert More", callback_data="menu_convert")],
+                [InlineKeyboardButton("Home", callback_data="main_menu")]
+            ]
+            await msg.edit_caption(
+                caption=(
+                    f"\u2705 *Conversion Successful!*\n\n"
+                    f"*Converted:* {amount:.6f} {from_asset}\n"
+                    f"*Received:* {to_amount:.6f} {to_asset}\n"
+                    f"*Rate:* 1 {from_asset} = {rate:.6f} {to_asset}"
+                ),
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+        else:
+            keyboard = [[InlineKeyboardButton("Home", callback_data="main_menu")]]
+            await msg.edit_caption(
+                caption=f"\u274c *Conversion Failed*\n\nInsufficient balance.",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+    except Exception as e:
+        logger.error(f"Conversion error: {e}")
+        keyboard = [[InlineKeyboardButton("Home", callback_data="main_menu")]]
+        await msg.edit_caption(
+            caption=f"\u274c *Conversion Failed*\n\n{str(e)}",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+
+async def show_convert_to(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return
+    query = update.callback_query
+    await query.answer()
+
+    from_asset = query.data.split("_")[2]
+    context.user_data["convert_from"] = from_asset
+
+    user_id = query.from_user.id
+    balance = db.get_internal_balance(user_id, from_asset)
+
+    to_assets = [a for a in CONVERTIBLE_ASSETS if a != from_asset]
+
+    keyboard = []
+    for asset in to_assets:
+        token_info = TOKENS.get(asset, {})
+        icon = token_info.get("icon", "")
+        keyboard.append([
+            InlineKeyboardButton(
+                f"{icon} {asset}",
+                callback_data=f"convert_to_{asset}"
+            )
+        ])
+
+    keyboard.append([InlineKeyboardButton("Back", callback_data="menu_convert")])
+    keyboard.append([InlineKeyboardButton("Home", callback_data="main_menu")])
+
+    text = (
+        f"*Convert {from_asset}*\n\n"
+        f"Available: {balance:.6f} {from_asset}\n\n"
+        f"Select asset to convert to:"
+    )
+    await edit_message_with_banner(
+        query, "convert", text, InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def show_convert_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return ConversationHandler.END
+    query = update.callback_query
+    await query.answer()
+
+    to_asset = query.data.split("_")[2]
+    context.user_data["convert_to"] = to_asset
+
+    from_asset = context.user_data.get("convert_from")
+    user_id = query.from_user.id
+    balance = db.get_internal_balance(user_id, from_asset)
+
+    context.user_data["convert_balance"] = str(balance)
+
+    rate = await PriceFetcher.get_conversion_rate(from_asset, to_asset)
+
+    keyboard = [[InlineKeyboardButton("Cancel", callback_data="cancel_convert")]]
+
+    text = (
+        f"*Convert {from_asset} to {to_asset}*\n\n"
+        f"Available: {balance:.6f} {from_asset}\n"
+        f"Rate: 1 {from_asset} = {rate:.6f} {to_asset}\n\n"
+        f"Enter amount to convert:"
+    )
+    await edit_message_with_banner(
+        query, "convert", text, InlineKeyboardMarkup(keyboard)
+    )
+
+    return CONVERT_AMOUNT
+
+
+async def receive_convert_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        return ConversationHandler.END
+
+    amount_str = update.message.text.strip()
+
+    try:
+        amount = Decimal(amount_str)
+        if amount <= 0:
+            raise ValueError("Amount must be positive")
+    except Exception:
+        await update.message.reply_text(
+            "*Invalid Amount*\nEnter a valid number.",
+            parse_mode="Markdown"
+        )
+        return CONVERT_AMOUNT
+
+    balance_str = context.user_data.get("convert_balance", "0")
+    try:
+        balance = Decimal(balance_str)
+    except Exception:
+        balance = Decimal("0")
+
+    if amount > balance:
+        await update.message.reply_text(
+            f"*Insufficient Balance*\nYou have {balance_str}.",
+            parse_mode="Markdown"
+        )
+        return CONVERT_AMOUNT
+
+    context.user_data["convert_amount"] = str(amount)
+
+    from_asset = context.user_data.get("convert_from")
+    to_asset = context.user_data.get("convert_to")
+
+    to_amount, rate = await PriceFetcher.calculate_conversion(from_asset, to_asset, amount)
+    context.user_data["convert_to_amount"] = str(to_amount)
+    context.user_data["convert_rate"] = rate
+
+    from_info = TOKENS.get(from_asset, {})
+    to_info = TOKENS.get(to_asset, {})
+    from_icon = from_info.get("icon", "")
+    to_icon = to_info.get("icon", "")
+
+    keyboard = [
+        [
+            InlineKeyboardButton("Confirm", callback_data="confirm_convert"),
+            InlineKeyboardButton("Cancel", callback_data="cancel_convert")
+        ]
+    ]
+
+    await update.message.reply_text(
+        f"*Confirm Conversion*\n\n"
+        f"From: {amount} {from_icon} {from_asset}\n"
+        f"To: {to_amount} {to_icon} {to_asset}\n"
+        f"Rate: 1 {from_asset} = {rate} {to_asset}\n\n"
+        f"This is an internal ledger conversion.",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+    return ConversationHandler.END
+
+
+async def execute_convert(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+    from_asset = context.user_data.get("convert_from")
+    to_asset = context.user_data.get("convert_to")
+    amount_str = context.user_data.get("convert_amount")
+    to_amount_str = context.user_data.get("convert_to_amount")
+    rate = context.user_data.get("convert_rate")
+
+    from_amount = Decimal(amount_str)
+    to_amount = Decimal(to_amount_str)
+
+    success = db.convert_balance(user_id, from_asset, to_asset, from_amount, to_amount, rate)
+
+    keyboard = [[InlineKeyboardButton("Home", callback_data="main_menu")]]
+
+    if success:
+        new_from_bal = db.get_internal_balance(user_id, from_asset)
+        new_to_bal = db.get_internal_balance(user_id, to_asset)
+
+        from_info = TOKENS.get(from_asset, {})
+        to_info = TOKENS.get(to_asset, {})
+        from_icon = from_info.get("icon", "")
+        to_icon = to_info.get("icon", "")
+
+        await query.edit_message_text(
+            f"*Conversion Complete*\n\n"
+            f"Converted: {amount_str} {from_icon} {from_asset}\n"
+            f"Received: {to_amount_str} {to_icon} {to_asset}\n"
+            f"Rate: 1 {from_asset} = {rate} {to_asset}\n\n"
+            f"New Balances:\n"
+            f"{from_icon} {from_asset}: {new_from_bal:.6f}\n"
+            f"{to_icon} {to_asset}: {new_to_bal:.6f}",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    else:
+        await query.edit_message_text(
+            "*Conversion Failed*\n\n"
+            "Insufficient balance for conversion.",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+    context.user_data.pop("convert_from", None)
+    context.user_data.pop("convert_to", None)
+    context.user_data.pop("convert_amount", None)
+    context.user_data.pop("convert_to_amount", None)
+    context.user_data.pop("convert_rate", None)
+    context.user_data.pop("convert_balance", None)
+
+
+async def cancel_convert(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_callback_auth(update):
+        return ConversationHandler.END
+    query = update.callback_query
+    await query.answer()
+
+    context.user_data.clear()
 
     await query.edit_message_text(
-        help_text,
+        "*Conversion Cancelled*",
         parse_mode="Markdown",
         reply_markup=get_back_button("main_menu")
     )
+    
+    return ConversationHandler.END
 
 
 async def show_tokens_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2515,20 +6355,10 @@ async def show_tokens_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
-    text = (
-        "\U0001F4B5 *Token Balances*\n\n"
-        "Select a token to check your balance:\n\n"
-        "*Available Tokens:*\n"
-    )
+    text = "*Token Balances*\nSelect a token to check:"
 
-    for token_key, token_info in TOKENS.items():
-        networks = ", ".join(token_info["networks"].keys())
-        text += f"{token_info['icon']} *{token_info['symbol']}* - {networks}\n"
-
-    await query.edit_message_text(
-        text,
-        parse_mode="Markdown",
-        reply_markup=get_token_keyboard()
+    await edit_message_with_banner(
+        query, "tokens", text, get_token_keyboard()
     )
 
 
@@ -2542,21 +6372,18 @@ async def show_token_networks(update: Update, context: ContextTypes.DEFAULT_TYPE
     token_info = TOKENS.get(token)
 
     if not token_info:
-        await query.edit_message_text(
-            "\u26a0\ufe0f Token not found",
-            reply_markup=get_back_button("menu_tokens")
+        await edit_message_with_banner(
+            query, "tokens", "*Token not found*", get_back_button("menu_tokens")
         )
         return
 
     text = (
-        f"{token_info['icon']} *{token_info['name']}*\n\n"
+        f"*{token_info['name']}*\n\n"
         f"Select a network to check your {token_info['symbol']} balance:"
     )
 
-    await query.edit_message_text(
-        text,
-        parse_mode="Markdown",
-        reply_markup=get_token_network_keyboard(token)
+    await edit_message_with_banner(
+        query, "tokens", text, get_token_network_keyboard(token)
     )
 
 
@@ -2573,9 +6400,8 @@ async def show_token_balance_networks(
     token_info = TOKENS.get(token)
 
     if not token_info:
-        await query.edit_message_text(
-            "\u26a0\ufe0f Token not found",
-            reply_markup=get_back_button("menu_balance")
+        await edit_message_with_banner(
+            query, "balance", "*Token not found*", get_back_button("menu_balance")
         )
         return
 
@@ -2585,24 +6411,20 @@ async def show_token_balance_networks(
         if net_info:
             keyboard.append([
                 InlineKeyboardButton(
-                    f"{net_info['icon']} {net_info['name']}",
+                    f"{net_info['name']}",
                     callback_data=f"tokenbal_{token}_{network}"
                 )
             ])
 
-    keyboard.append([
-        InlineKeyboardButton("\U0001F519 Back", callback_data="menu_balance")
-    ])
+    keyboard.append([InlineKeyboardButton("Back", callback_data="menu_balance")])
 
     text = (
-        f"{token_info['icon']} *{token_info['name']}*\n\n"
+        f"*{token_info['name']}*\n\n"
         f"Select a network to check your {token_info['symbol']} balance:"
     )
 
-    await query.edit_message_text(
-        text,
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+    await edit_message_with_banner(
+        query, "balance", text, InlineKeyboardMarkup(keyboard)
     )
 
 
@@ -2621,9 +6443,8 @@ async def check_token_balance(update: Update, context: ContextTypes.DEFAULT_TYPE
     network_info = NETWORKS.get(network)
 
     if not token_info or not network_info:
-        await query.edit_message_text(
-            "\u26a0\ufe0f Invalid token or network",
-            reply_markup=get_back_button("menu_tokens")
+        await edit_message_with_banner(
+            query, "tokens", "*Invalid token or network*", get_back_button("menu_tokens")
         )
         return
 
@@ -2632,27 +6453,24 @@ async def check_token_balance(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not wallet:
         keyboard = [
             [InlineKeyboardButton(
-                f"\u2795 Generate {network_info['name']} Wallet",
+                f"Generate {network_info['name']} Wallet",
                 callback_data=f"gen_{network}"
             )],
-            [InlineKeyboardButton(
-                "\U0001F519 Back",
-                callback_data=f"token_{token}"
-            )]
+            [InlineKeyboardButton("Back", callback_data=f"token_{token}")]
         ]
-        await query.edit_message_text(
-            f"\u26a0\ufe0f *No {network_info['name']} Wallet*\n\n"
+        await edit_message_with_banner(
+            query, "tokens",
+            f"*No {network_info['name']} Wallet*\n\n"
             f"You need a {network_info['name']} wallet to check "
             f"{token_info['symbol']} balance.",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            InlineKeyboardMarkup(keyboard)
         )
         return
 
-    await query.edit_message_text(
-        f"\u23f3 *Fetching {token_info['symbol']} balance on "
-        f"{network_info['name']}...*",
-        parse_mode="Markdown"
+    await edit_message_with_banner(
+        query, "tokens",
+        f"*Fetching {token_info['symbol']} balance on {network_info['name']}...*",
+        None
     )
 
     balance_info = await BalanceChecker.get_token_balance(
@@ -2661,27 +6479,19 @@ async def check_token_balance(update: Update, context: ContextTypes.DEFAULT_TYPE
     balance_str = balance_info.get("balance", "0")
 
     keyboard = [
-        [InlineKeyboardButton(
-            "\U0001F504 Refresh",
-            callback_data=f"tokenbal_{token}_{network}"
-        )],
-        [InlineKeyboardButton(
-            "\U0001F519 Back",
-            callback_data=f"token_{token}"
-        )],
-        [InlineKeyboardButton(
-            "\U0001F3E0 Main Menu",
-            callback_data="main_menu"
-        )]
+        [InlineKeyboardButton("Refresh", callback_data=f"tokenbal_{token}_{network}")],
+        [InlineKeyboardButton("Back", callback_data=f"token_{token}")],
+        [InlineKeyboardButton("Main Menu", callback_data="main_menu")]
     ]
 
-    await query.edit_message_text(
-        f"{token_info['icon']} *{token_info['symbol']} Balance*\n\n"
-        f"{network_info['icon']} *Network:* {network_info['name']}\n"
-        f"\U0001F4B0 *Balance:* `{balance_str} {token_info['symbol']}`\n\n"
-        f"\U0001F4CD *Wallet:*\n`{wallet['address']}`",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+    text = (
+        f"*{token_info['symbol']} Balance*\n\n"
+        f"*Network:* {network_info['name']}\n"
+        f"*Balance:* `{balance_str} {token_info['symbol']}`\n\n"
+        f"*Wallet:*\n`{wallet['address']}`"
+    )
+    await edit_message_with_banner(
+        query, "tokens", text, InlineKeyboardMarkup(keyboard)
     )
 
 
@@ -2699,12 +6509,31 @@ async def handle_text_commands(
         await start(update, context)
 
 
+def get_ledger_asset(network: str, token_key: str = None) -> str:
+    if token_key:
+        return token_key
+    network_to_asset = {
+        "ETH": "ETH",
+        "BSC": "BNB",
+        "POLYGON": "MATIC",
+        "SOLANA": "SOL",
+        "TRON": "TRX",
+        "LTC": "LTC"
+    }
+    return network_to_asset.get(network, network)
+
+
 async def check_wallet_transactions(application):
-    global wallet_balances_cache
+    global wallet_balances_cache, wallet_cache_initialized, notification_cooldowns
+    import time
 
     wallets = db.get_all_wallets(ALLOWED_USER_ID)
     if not wallets:
         return
+
+    # On first run, just initialize the cache without sending notifications
+    # This prevents spam notifications for existing balances when bot starts
+    is_first_run = not wallet_cache_initialized
 
     async def send_balance_notification(
         network, address, symbol, old_balance, new_balance, token_name=None
@@ -2717,35 +6546,48 @@ async def check_wallet_transactions(application):
 
         diff = new_val - old_val
         network_info = NETWORKS.get(network, {})
-        icon = network_info.get("icon", "")
-        token_icon = TOKENS.get(symbol, {}).get("icon", icon) if token_name else icon
 
-        if diff > 0:
-            msg = (
-                f"\U0001F4E5 *Incoming Transaction Detected!*\n\n"
-                f"{token_icon} *Asset:* {symbol}\n"
-                f"\U0001F310 *Network:* {network_info.get('name', network)}\n"
-                f"\U0001F4B0 *Amount:* `+{diff} {symbol}`\n"
-                f"\U0001F4CA *New Balance:* `{new_balance} {symbol}`\n\n"
-                f"\U0001F4CD *Wallet:*\n`{address}`"
-            )
-        else:
-            msg = (
-                f"\U0001F4E4 *Outgoing Transaction Detected!*\n\n"
-                f"{token_icon} *Asset:* {symbol}\n"
-                f"\U0001F310 *Network:* {network_info.get('name', network)}\n"
-                f"\U0001F4B8 *Amount:* `{diff} {symbol}`\n"
-                f"\U0001F4CA *New Balance:* `{new_balance} {symbol}`\n\n"
-                f"\U0001F4CD *Wallet:*\n`{address}`"
-            )
+        network_short = network
+        if network == "TRON":
+            network_short = "TRX"
+        elif network == "SOLANA":
+            network_short = "SOL"
+        elif network == "POLYGON":
+            network_short = "MATIC"
+
+        # Filter out small balance changes (noise from RPC inconsistencies)
+        # Use higher threshold for stablecoins due to Polygon RPC fluctuations
+        is_native = token_name is None
+        min_threshold = Decimal("0.0001") if is_native else Decimal("0.5")
+        if abs(diff) < min_threshold:
+            return
+
+        # Only send notifications for deposits, not withdrawals
+        if diff <= 0:
+            return
+        
+        # Check if notifications are enabled
+        if not notifications_enabled:
+            return
+        
+        # Cooldown: Don't send notification for same token/network within 5 minutes
+        cooldown_key = f"{network}:{token_name or 'NATIVE'}"
+        current_time = time.time()
+        last_notification = notification_cooldowns.get(cooldown_key, 0)
+        if current_time - last_notification < 300:  # 5 minute cooldown
+            return
+        notification_cooldowns[cooldown_key] = current_time
+
+        msg = (
+            f"*_Deposit Confirmed_*\n\n"
+            f"*Token:* {symbol} [{network_short}]\n"
+            f"*Amount:* {diff}\n"
+            f"*Current Balance:* {new_balance} {symbol}"
+        )
 
         keyboard = [[
             InlineKeyboardButton(
-                "\U0001F50D View Details",
-                callback_data=f"wallet_{network}"
-            ),
-            InlineKeyboardButton(
-                "\U0001F517 Explorer",
+                "Explorer",
                 url=f"{network_info.get('explorer', '')}/address/{address}"
             )
         ]]
@@ -2777,8 +6619,19 @@ async def check_wallet_transactions(application):
             symbol = balance_info.get("symbol", network)
             cache_key = f"{network}:{address}:NATIVE"
 
-            if cache_key in wallet_balances_cache:
+            if cache_key in wallet_balances_cache and not is_first_run:
                 old_balance = wallet_balances_cache[cache_key]
+                old_val = Decimal(old_balance) if old_balance else Decimal("0")
+                new_val = Decimal(current_balance) if current_balance else Decimal("0")
+                diff = new_val - old_val
+
+                if diff > Decimal("0.0001"):
+                    ledger_asset = get_ledger_asset(network)
+                    db.credit_balance(
+                        ALLOWED_USER_ID, ledger_asset, diff, "deposit", network
+                    )
+                    logger.info(f"Credited {diff} {ledger_asset} to internal balance")
+
                 await send_balance_notification(
                     network, address, symbol, old_balance, current_balance
                 )
@@ -2787,6 +6640,9 @@ async def check_wallet_transactions(application):
 
         except Exception as e:
             logger.error(f"Error checking native balance for {network}: {e}")
+
+        # Add delay between RPC calls to avoid rate limiting
+        await asyncio.sleep(3)
 
         for token_key in ["USDT", "USDC"]:
             token_info = TOKENS.get(token_key, {})
@@ -2809,8 +6665,22 @@ async def check_wallet_transactions(application):
                 token_symbol = token_balance_info.get("symbol", token_key)
                 token_cache_key = f"{network}:{address}:{token_key}"
 
-                if token_cache_key in wallet_balances_cache:
+                if token_cache_key in wallet_balances_cache and not is_first_run:
                     old_token_balance = wallet_balances_cache[token_cache_key]
+                    old_val = Decimal(old_token_balance) if old_token_balance else Decimal("0")
+                    new_val = (
+                        Decimal(current_token_balance) if current_token_balance
+                        else Decimal("0")
+                    )
+                    diff = new_val - old_val
+
+                    if diff > Decimal("0.0001"):
+                        ledger_asset = get_ledger_asset(network, token_key)
+                        db.credit_balance(
+                            ALLOWED_USER_ID, ledger_asset, diff, "deposit", network
+                        )
+                        logger.info(f"Credited {diff} {ledger_asset} to internal balance")
+
                     await send_balance_notification(
                         network, address, token_symbol,
                         old_token_balance, current_token_balance, token_key
@@ -2820,24 +6690,136 @@ async def check_wallet_transactions(application):
 
             except Exception as e:
                 logger.error(f"Error checking {token_key} balance on {network}: {e}")
+            
+            # Add delay between token balance checks to avoid rate limiting
+            await asyncio.sleep(3)
+
+    # Mark cache as initialized after first run completes
+    if is_first_run:
+        wallet_cache_initialized = True
+        logger.info("Wallet balance cache initialized - notifications will start from next check")
 
 
 async def transaction_monitor_loop(application):
     import asyncio
-    logger.info("Transaction monitor started - checking every 60 seconds")
+    logger.info("Transaction monitor started - checking every 180 seconds")
     await asyncio.sleep(10)
     while True:
         try:
             await check_wallet_transactions(application)
         except Exception as e:
             logger.error(f"Transaction monitor error: {e}")
-        await asyncio.sleep(60)
+        await asyncio.sleep(180)  # 3 minutes between checks to reduce RPC calls
+
+
+async def background_sync_balances():
+    """Background task to sync balances every 300 seconds (5 minutes)."""
+    import asyncio
+    logger.info("Background balance sync started - syncing every 300 seconds")
+    await asyncio.sleep(60)  # Offset from transaction monitor
+    
+    while True:
+        try:
+            # Sync balances for all authorized users
+            for user_id in USER_ACCESS.keys():
+                wallets = db.get_all_wallets(user_id)
+                if not wallets:
+                    continue
+                
+                # Aggregate token balances across all networks
+                token_totals = {"USDT": Decimal("0"), "USDC": Decimal("0")}
+                
+                for wallet in wallets:
+                    network = wallet["network"]
+                    address = wallet["address"]
+                    
+                    # Sync native balances
+                    try:
+                        balance_info = await BalanceChecker.get_balance(network, address)
+                        if not balance_info.get("error"):
+                            onchain_balance = Decimal(balance_info.get("balance", "0"))
+                            ledger_asset = get_ledger_asset(network)
+                            internal_balance = db.get_internal_balance(user_id, ledger_asset)
+                            
+                            # Only log significant changes (> 0.01)
+                            diff = abs(onchain_balance - internal_balance)
+                            if diff > Decimal("0.01"):
+                                db.update_internal_balance(user_id, ledger_asset, onchain_balance)
+                                logger.info(f"Background sync: {user_id} {ledger_asset} {internal_balance} -> {onchain_balance}")
+                            elif onchain_balance != internal_balance:
+                                # Still update but don't log small changes
+                                db.update_internal_balance(user_id, ledger_asset, onchain_balance)
+                    except Exception as e:
+                        logger.debug(f"Background sync error for {network}: {e}")
+                    
+                    # Add delay between RPC calls to avoid rate limiting
+                    await asyncio.sleep(2)
+                    
+                    # Collect token balances
+                    for token_key in ["USDT", "USDC"]:
+                        token_info = TOKENS.get(token_key, {})
+                        if network not in token_info.get("networks", {}):
+                            continue
+                        network_token = token_info["networks"][network]
+                        if network_token.get("native"):
+                            continue
+                        
+                        try:
+                            token_balance_info = await BalanceChecker.get_token_balance(
+                                token_key, network, address
+                            )
+                            if not token_balance_info.get("error"):
+                                onchain_token = Decimal(token_balance_info.get("balance", "0"))
+                                token_totals[token_key] += onchain_token
+                        except Exception as e:
+                            logger.debug(f"Background sync error for {token_key} on {network}: {e}")
+                        
+                        # Add delay between RPC calls to avoid rate limiting
+                        await asyncio.sleep(2)
+                
+                # Update aggregated token balances
+                for token_key in ["USDT", "USDC"]:
+                    total_onchain = token_totals[token_key]
+                    ledger_asset = get_ledger_asset(None, token_key)
+                    internal_balance = db.get_internal_balance(user_id, ledger_asset)
+                    
+                    # Only log significant changes (> 0.01)
+                    diff = abs(total_onchain - internal_balance)
+                    if diff > Decimal("0.01"):
+                        db.update_internal_balance(user_id, ledger_asset, total_onchain)
+                        logger.info(f"Background sync: {user_id} {ledger_asset} {internal_balance} -> {total_onchain}")
+                    elif total_onchain != internal_balance:
+                        # Still update but don't log small changes
+                        db.update_internal_balance(user_id, ledger_asset, total_onchain)
+                
+        except Exception as e:
+            logger.error(f"Background sync error: {e}")
+        
+        await asyncio.sleep(300)  # 5 minutes between syncs to reduce RPC calls
 
 
 async def start_transaction_monitor(application):
     import asyncio
     asyncio.create_task(transaction_monitor_loop(application))
     logger.info("Transaction monitor background task created")
+    asyncio.create_task(background_sync_balances())
+    logger.info("Background balance sync task created")
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Global error handler to prevent bot from dying on exceptions."""
+    logger.error(f"Exception while handling an update: {context.error}")
+    logger.error(f"Traceback: {traceback.format_exc()}")
+    
+    try:
+        if update and hasattr(update, 'effective_chat') and update.effective_chat:
+            chat_id = update.effective_chat.id
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="An error occurred. Please try again or use /start to restart."
+            )
+    except Exception as e:
+        logger.error(f"Failed to send error message to user: {e}")
 
 
 def main():
@@ -2852,8 +6834,48 @@ def main():
         .build()
     )
 
+    deposit_handler = ConversationHandler(
+        entry_points=[
+            CommandHandler("deposit", deposit_command),
+            CallbackQueryHandler(
+                show_deposit_menu,
+                pattern=r"^menu_deposit$"
+            )
+        ],
+        states={
+            DEPOSIT_TOKEN: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_deposit_token
+                ),
+                CallbackQueryHandler(show_tokens_list_popup, pattern="^show_tokens_list_deposit$")
+            ],
+            DEPOSIT_NETWORK: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_deposit_network
+                )
+            ],
+            DEPOSIT_CONFIRM_SELECTION: [
+                CallbackQueryHandler(confirm_deposit_selection, pattern="^confirm_deposit_selection$"),
+                CallbackQueryHandler(show_deposit_menu, pattern="^menu_deposit$")
+            ]
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel_command),
+            CallbackQueryHandler(show_main_menu, pattern="^main_menu$"),
+            CallbackQueryHandler(show_deposit_menu, pattern="^menu_deposit$")
+        ],
+        per_message=False
+    )
+
     withdraw_handler = ConversationHandler(
         entry_points=[
+            CommandHandler("withdraw", withdraw_command),
+            CallbackQueryHandler(
+                show_withdraw_menu,
+                pattern=r"^menu_withdraw$"
+            ),
             CallbackQueryHandler(
                 start_withdraw,
                 pattern=r"^withdraw_[A-Z]+$"
@@ -2861,13 +6883,44 @@ def main():
             CallbackQueryHandler(
                 show_token_withdraw_info,
                 pattern=r"^tokenwd_[A-Z]+_[A-Z]+$"
+            ),
+            CallbackQueryHandler(
+                show_combo_withdraw,
+                pattern=r"^withdraw_combo_[A-Z]+_[A-Z]+$"
+            ),
+            CallbackQueryHandler(
+                show_token_withdraw_networks,
+                pattern=r"^withdraw_token_[A-Z]+$"
             )
         ],
         states={
+            WITHDRAW_TOKEN: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_withdraw_token
+                ),
+                CallbackQueryHandler(show_tokens_list_popup, pattern="^show_tokens_list_withdraw$")
+            ],
+            WITHDRAW_NETWORK: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_withdraw_network
+                )
+            ],
+            WITHDRAW_CONFIRM_SELECTION: [
+                CallbackQueryHandler(confirm_withdraw_selection, pattern="^confirm_withdraw_selection$"),
+                CallbackQueryHandler(show_withdraw_menu, pattern="^menu_withdraw$")
+            ],
             WITHDRAW_AMOUNT: [
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND,
                     receive_withdraw_amount
+                )
+            ],
+            WITHDRAW_QUICK_NETWORK: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_withdraw_quick_network
                 )
             ],
             WITHDRAW_ADDRESS: [
@@ -2881,6 +6934,7 @@ def main():
             ]
         },
         fallbacks=[
+            CommandHandler("cancel", cancel_command),
             CallbackQueryHandler(cancel_withdraw, pattern="^cancel_withdraw$"),
             CallbackQueryHandler(show_main_menu, pattern="^main_menu$"),
             CallbackQueryHandler(show_withdraw_menu, pattern="^menu_withdraw$")
@@ -2888,11 +6942,116 @@ def main():
         per_message=False
     )
 
+    # Generate wallet conversation handler
+    generate_handler = ConversationHandler(
+        entry_points=[
+            CommandHandler("generate", generate_command),
+            CallbackQueryHandler(
+                show_generate_menu,
+                pattern=r"^menu_generate$"
+            )
+        ],
+        states={
+            GENERATE_NETWORK: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_generate_network
+                )
+            ],
+            GENERATE_CONFIRM: [
+                CallbackQueryHandler(confirm_generate_ai, pattern="^confirm_generate_ai$")
+            ]
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel_command),
+            CallbackQueryHandler(show_main_menu, pattern="^main_menu$")
+        ],
+        per_message=False
+    )
+
+    # Balance check conversation handler
+    balance_handler = ConversationHandler(
+        entry_points=[
+            CommandHandler("balance", balance_command),
+            CallbackQueryHandler(
+                show_balance_menu,
+                pattern=r"^menu_balance$"
+            )
+        ],
+        states={
+            BALANCE_NETWORK: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_balance_network
+                )
+            ]
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel_command),
+            CallbackQueryHandler(show_main_menu, pattern="^main_menu$")
+        ],
+        per_message=False
+    )
+
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("menu", start))
     application.add_handler(CommandHandler("send", send_command))
+    application.add_handler(CommandHandler("wallets", wallets_command))
+    application.add_handler(CommandHandler("tokens", tokens_command))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("cancel", cancel_command))
+    application.add_handler(CommandHandler("check", check_command))
+    application.add_handler(CommandHandler("notification", notification_command))
+    application.add_handler(CommandHandler("notifications", notification_command))
+    application.add_handler(CommandHandler("sync", sync_command))
+    application.add_handler(CommandHandler("fix", fix_command))
 
+    application.add_handler(deposit_handler)
     application.add_handler(withdraw_handler)
+    application.add_handler(generate_handler)
+    application.add_handler(balance_handler)
+
+    # Convert conversation handler (AI flow)
+    convert_handler_ai = ConversationHandler(
+        entry_points=[
+            CommandHandler("convert", convert_command),
+            CallbackQueryHandler(
+                show_convert_menu,
+                pattern=r"^menu_convert$"
+            )
+        ],
+        states={
+            CONVERT_FROM_ASSET: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_convert_from_asset
+                )
+            ],
+            CONVERT_TO_ASSET: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_convert_to_asset
+                )
+            ],
+            CONVERT_AMOUNT_AI: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_convert_amount_ai
+                )
+            ]
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel_command),
+            CallbackQueryHandler(cancel_convert, pattern="^cancel_convert$"),
+            CallbackQueryHandler(show_main_menu, pattern="^main_menu$")
+        ],
+        per_message=False
+    )
+    application.add_handler(convert_handler_ai)
+    
+    application.add_handler(
+        CallbackQueryHandler(confirm_convert_ai, pattern="^confirm_convert_ai$")
+    )
 
     application.add_handler(
         CallbackQueryHandler(show_main_menu, pattern="^main_menu$")
@@ -2905,9 +7064,6 @@ def main():
     )
     application.add_handler(
         CallbackQueryHandler(refresh_balance, pattern=r"^refresh_[A-Z]+$")
-    )
-    application.add_handler(
-        CallbackQueryHandler(show_generate_menu, pattern="^menu_generate$")
     )
     application.add_handler(
         CallbackQueryHandler(generate_wallet, pattern=r"^gen_[A-Z]+$")
@@ -2938,6 +7094,24 @@ def main():
     )
     application.add_handler(
         CallbackQueryHandler(
+            show_combo_deposit,
+            pattern=r"^deposit_combo_[A-Z]+_[A-Z]+$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            refresh_deposit_balance,
+            pattern=r"^refresh_dep_[A-Z]+_[A-Z]+$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            refresh_send_balance,
+            pattern=r"^refresh_send_[A-Z]+_[A-Z]+$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
             show_token_withdraw_networks,
             pattern=r"^withdraw_token_[A-Z]+$"
         )
@@ -2947,9 +7121,6 @@ def main():
     )
     application.add_handler(
         CallbackQueryHandler(lambda u, c: u.callback_query.answer(), pattern="^ignore$")
-    )
-    application.add_handler(
-        CallbackQueryHandler(show_balance_menu, pattern="^menu_balance$")
     )
     application.add_handler(
         CallbackQueryHandler(check_balance, pattern=r"^balance_")
@@ -2978,13 +7149,19 @@ def main():
     application.add_handler(
         CallbackQueryHandler(check_token_balance, pattern=r"^tokenbal_[A-Z]+_[A-Z]+$")
     )
+    application.add_handler(
+        CallbackQueryHandler(toggle_notifications, pattern=r"^notif_(stop|resume)$")
+    )
 
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_commands)
     )
 
+    # Add global error handler to prevent bot from dying
+    application.add_error_handler(error_handler)
+
     logger.info("Starting Depo Bot with enhanced UI...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    application.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
