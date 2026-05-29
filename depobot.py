@@ -385,6 +385,30 @@ def resolve_network(network_or_symbol: str) -> str:
     return SYMBOL_TO_NETWORK.get(network_or_symbol, network_or_symbol)
 
 
+def get_explorer_address_url(network: str, address: str) -> str:
+    """Get the block explorer URL for a wallet address on a given network."""
+    info = NETWORKS.get(network, {})
+    explorer = info.get("explorer", "")
+    if network == "SOLANA":
+        return f"{explorer}/account/{address}"
+    elif network == "TRON":
+        return f"{explorer}/#/address/{address}"
+    else:
+        return f"{explorer}/address/{address}"
+
+
+def get_explorer_tx_url(network: str, tx_hash: str) -> str:
+    """Get the block explorer URL for a transaction hash on a given network."""
+    info = NETWORKS.get(network, {})
+    explorer = info.get("explorer", "")
+    if network == "TRON":
+        return f"{explorer}/#/transaction/{tx_hash}"
+    elif network == "SOLANA":
+        return f"{explorer}/tx/{tx_hash}"
+    else:
+        return f"{explorer}/tx/{tx_hash}"
+
+
 ERC20_ABI = [
     {
         "constant": True,
@@ -513,6 +537,324 @@ def detect_network_from_address(address: str):
         return ['ETH', 'BSC', 'POLYGON']
     
     return None
+
+
+def parse_explorer_link(url: str):
+    """Parse a blockchain explorer link and return (network, tx_hash) or None."""
+    import re
+    explorer_patterns = [
+        (r'etherscan\.io/tx/(0x[0-9a-fA-F]{64})', 'ETH'),
+        (r'bscscan\.com/tx/(0x[0-9a-fA-F]{64})', 'BSC'),
+        (r'polygonscan\.com/tx/(0x[0-9a-fA-F]{64})', 'POLYGON'),
+        (r'solscan\.io/tx/([1-9A-HJ-NP-Za-km-z]{64,128})', 'SOLANA'),
+        (r'tronscan\.org/#/transaction/([0-9a-fA-F]{64})', 'TRON'),
+        (r'blockchair\.com/litecoin/transaction/([0-9a-fA-F]{64})', 'LTC'),
+    ]
+    for pattern, network in explorer_patterns:
+        match = re.search(pattern, url)
+        if match:
+            return (network, match.group(1))
+    return None
+
+
+def detect_tx_hash(text: str):
+    """Detect if text is a transaction hash and return (possible_networks, tx_hash) or None."""
+    import re
+    text = text.strip()
+    if text.startswith('http'):
+        result = parse_explorer_link(text)
+        if result:
+            return ([result[0]], result[1])
+        return None
+    if re.match(r'^0x[0-9a-fA-F]{64}$', text):
+        return (['ETH', 'BSC', 'POLYGON'], text)
+    if re.match(r'^[0-9a-fA-F]{64}$', text):
+        return (['TRON'], text)
+    if re.match(r'^[1-9A-HJ-NP-Za-km-z]{64,128}$', text) and not text.startswith('T'):
+        return (['SOLANA'], text)
+    return None
+
+
+async def fetch_evm_tx_details(network: str, tx_hash: str) -> dict:
+    """Fetch transaction details from an EVM network."""
+    w3 = get_web3_with_retry(network)
+    if not w3:
+        return {"error": f"Could not connect to {network}"}
+    try:
+        tx = w3.eth.get_transaction(tx_hash)
+        receipt = w3.eth.get_transaction_receipt(tx_hash)
+        block = w3.eth.get_block(tx.blockNumber)
+        timestamp = block.timestamp
+        value = Decimal(tx.value) / Decimal(10 ** 18)
+        status = "Success" if receipt.status == 1 else "Failed"
+        result = {
+            "network": network,
+            "hash": tx_hash,
+            "from": tx["from"],
+            "to": tx.to or "Contract Creation",
+            "value": str(value),
+            "symbol": NETWORKS[network]["symbol"],
+            "timestamp": timestamp,
+            "status": status,
+            "block": tx.blockNumber,
+            "gas_used": receipt.gasUsed,
+        }
+        if tx.input and tx.input != b'' and tx.input.hex() != '0x':
+            input_hex = tx.input.hex()
+            if input_hex.startswith('a9059cbb'):
+                to_addr = '0x' + input_hex[32:72]
+                amount_hex = input_hex[72:136]
+                raw_amount = int(amount_hex, 16)
+                for token_key, token_info in TOKENS.items():
+                    if network in token_info.get("networks", {}):
+                        net_token = token_info["networks"][network]
+                        if not net_token.get("native") and net_token.get("address", "").lower() == (tx.to or "").lower():
+                            decimals = net_token.get("decimals", 18)
+                            token_amount = Decimal(raw_amount) / Decimal(10 ** decimals)
+                            result["token_transfer"] = True
+                            result["token_symbol"] = token_info["symbol"]
+                            result["token_amount"] = str(token_amount)
+                            result["token_to"] = Web3.to_checksum_address(to_addr)
+                            break
+        return result
+    except Exception as e:
+        return {"error": str(e)}
+
+
+async def fetch_tron_tx_details(tx_hash: str) -> dict:
+    """Fetch transaction details from TRON network."""
+    headers = {"TRON-PRO-API-KEY": TRONGRID_API_KEY}
+    try:
+        async with aiohttp.ClientSession() as session:
+            url = f"{NETWORKS['TRON']['rpc']}/v1/transactions/{tx_hash}"
+            async with session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    return {"error": f"HTTP {resp.status}"}
+                data = await resp.json()
+
+            if not data.get("data") or len(data["data"]) == 0:
+                url2 = f"{NETWORKS['TRON']['rpc']}/wallet/gettransactionbyid"
+                async with session.post(url2, json={"value": tx_hash}, headers=headers) as resp2:
+                    data2 = await resp2.json()
+                    if not data2.get("txID"):
+                        return {"error": "Transaction not found"}
+                    tx_data = data2
+                    contract = tx_data.get("raw_data", {}).get("contract", [{}])[0]
+                    contract_type = contract.get("type", "")
+                    params = contract.get("parameter", {}).get("value", {})
+                    timestamp = tx_data.get("raw_data", {}).get("timestamp", 0) // 1000
+                    result = {
+                        "network": "TRON",
+                        "hash": tx_hash,
+                        "timestamp": timestamp,
+                        "status": "Success" if tx_data.get("ret", [{}])[0].get("contractRet") == "SUCCESS" else "Failed",
+                    }
+                    if contract_type == "TransferContract":
+                        from_hex = params.get("owner_address", "")
+                        to_hex = params.get("to_address", "")
+                        amount = params.get("amount", 0)
+                        from tronpy.keys import to_base58check_address
+                        result["from"] = to_base58check_address(from_hex) if from_hex else "Unknown"
+                        result["to"] = to_base58check_address(to_hex) if to_hex else "Unknown"
+                        result["value"] = str(Decimal(amount) / Decimal(10 ** 6))
+                        result["symbol"] = "TRX"
+                    elif contract_type == "TriggerSmartContract":
+                        from_hex = params.get("owner_address", "")
+                        contract_addr = params.get("contract_address", "")
+                        from tronpy.keys import to_base58check_address
+                        result["from"] = to_base58check_address(from_hex) if from_hex else "Unknown"
+                        call_data = params.get("data", "")
+                        if call_data.startswith("a9059cbb"):
+                            to_hex_raw = call_data[32:72]
+                            to_hex_addr = "41" + to_hex_raw[-40:]
+                            amount_hex = call_data[72:136]
+                            raw_amount = int(amount_hex, 16)
+                            result["to"] = to_base58check_address(to_hex_addr)
+                            contract_base58 = to_base58check_address(contract_addr) if contract_addr else ""
+                            token_symbol = "Unknown Token"
+                            decimals = 6
+                            for tk, ti in TOKENS.items():
+                                if "TRON" in ti.get("networks", {}):
+                                    if ti["networks"]["TRON"].get("address") == contract_base58:
+                                        token_symbol = ti["symbol"]
+                                        decimals = ti["networks"]["TRON"].get("decimals", 6)
+                                        break
+                            result["token_transfer"] = True
+                            result["token_symbol"] = token_symbol
+                            result["token_amount"] = str(Decimal(raw_amount) / Decimal(10 ** decimals))
+                            result["token_to"] = result["to"]
+                        else:
+                            result["to"] = to_base58check_address(contract_addr) if contract_addr else "Contract"
+                            result["value"] = "0"
+                            result["symbol"] = "TRX"
+                    return result
+
+            tx_info = data["data"][0]
+            raw_data = tx_info.get("raw_data", {})
+            contract = raw_data.get("contract", [{}])[0]
+            contract_type = contract.get("type", "")
+            params = contract.get("parameter", {}).get("value", {})
+            timestamp = raw_data.get("timestamp", 0) // 1000
+            ret = tx_info.get("ret", [{}])[0]
+            status = "Success" if ret.get("contractRet") == "SUCCESS" else "Failed"
+
+            result = {
+                "network": "TRON",
+                "hash": tx_hash,
+                "timestamp": timestamp,
+                "status": status,
+            }
+
+            if contract_type == "TransferContract":
+                from tronpy.keys import to_base58check_address
+                from_hex = params.get("owner_address", "")
+                to_hex = params.get("to_address", "")
+                amount = params.get("amount", 0)
+                result["from"] = to_base58check_address(from_hex) if from_hex else "Unknown"
+                result["to"] = to_base58check_address(to_hex) if to_hex else "Unknown"
+                result["value"] = str(Decimal(amount) / Decimal(10 ** 6))
+                result["symbol"] = "TRX"
+            elif contract_type == "TriggerSmartContract":
+                from tronpy.keys import to_base58check_address
+                from_hex = params.get("owner_address", "")
+                contract_addr = params.get("contract_address", "")
+                result["from"] = to_base58check_address(from_hex) if from_hex else "Unknown"
+                call_data = params.get("data", "")
+                if call_data.startswith("a9059cbb"):
+                    to_hex_raw = call_data[32:72]
+                    to_hex_addr = "41" + to_hex_raw[-40:]
+                    amount_hex = call_data[72:136]
+                    raw_amount = int(amount_hex, 16)
+                    result["to"] = to_base58check_address(to_hex_addr)
+                    contract_base58 = to_base58check_address(contract_addr) if contract_addr else ""
+                    token_symbol = "Unknown Token"
+                    decimals = 6
+                    for tk, ti in TOKENS.items():
+                        if "TRON" in ti.get("networks", {}):
+                            if ti["networks"]["TRON"].get("address") == contract_base58:
+                                token_symbol = ti["symbol"]
+                                decimals = ti["networks"]["TRON"].get("decimals", 6)
+                                break
+                    result["token_transfer"] = True
+                    result["token_symbol"] = token_symbol
+                    result["token_amount"] = str(Decimal(raw_amount) / Decimal(10 ** decimals))
+                    result["token_to"] = result["to"]
+                else:
+                    result["to"] = to_base58check_address(contract_addr) if contract_addr else "Contract"
+                    result["value"] = "0"
+                    result["symbol"] = "TRX"
+            else:
+                result["from"] = "Unknown"
+                result["to"] = "Unknown"
+                result["value"] = "0"
+                result["symbol"] = "TRX"
+
+            return result
+    except Exception as e:
+        return {"error": str(e)}
+
+
+async def fetch_solana_tx_details(tx_hash: str) -> dict:
+    """Fetch transaction details from Solana network."""
+    try:
+        async with aiohttp.ClientSession() as session:
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getTransaction",
+                "params": [tx_hash, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}]
+            }
+            async with session.post(NETWORKS['SOLANA']['rpc'], json=payload) as resp:
+                data = await resp.json()
+
+            if not data.get("result"):
+                return {"error": "Transaction not found"}
+
+            result_data = data["result"]
+            meta = result_data.get("meta", {})
+            block_time = result_data.get("blockTime", 0)
+            status = "Success" if meta.get("err") is None else "Failed"
+
+            tx_msg = result_data.get("transaction", {}).get("message", {})
+            accounts = tx_msg.get("accountKeys", [])
+            from_addr = accounts[0]["pubkey"] if accounts else "Unknown"
+
+            instructions = tx_msg.get("instructions", [])
+            to_addr = "Unknown"
+            value = "0"
+            symbol = "SOL"
+
+            for ix in instructions:
+                parsed = ix.get("parsed", {})
+                if isinstance(parsed, dict):
+                    ix_type = parsed.get("type", "")
+                    info = parsed.get("info", {})
+                    if ix_type in ["transfer", "transferChecked"]:
+                        to_addr = info.get("destination", info.get("recipient", "Unknown"))
+                        if "lamports" in info:
+                            value = str(Decimal(info["lamports"]) / Decimal(10 ** 9))
+                            symbol = "SOL"
+                        elif "tokenAmount" in info:
+                            value = info["tokenAmount"].get("uiAmountString", "0")
+                            symbol = "SPL Token"
+                        break
+
+            return {
+                "network": "SOLANA",
+                "hash": tx_hash,
+                "from": from_addr,
+                "to": to_addr,
+                "value": value,
+                "symbol": symbol,
+                "timestamp": block_time,
+                "status": status,
+            }
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def format_tx_details(details: dict) -> str:
+    """Format transaction details into a Telegram message."""
+    from datetime import datetime, timezone, timedelta
+    if details.get("error"):
+        return f"\u274c *Error:* {details['error']}"
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    ts = details.get("timestamp", 0)
+    if ts:
+        dt = datetime.fromtimestamp(ts, tz=ist)
+        date_str = dt.strftime("%d %b %Y, %I:%M:%S %p IST")
+    else:
+        date_str = "Unknown"
+
+    network = details.get("network", "Unknown")
+    network_name = NETWORKS.get(network, {}).get("name", network)
+    network_icon = NETWORKS.get(network, {}).get("icon", "")
+    status = details.get("status", "Unknown")
+    status_icon = "\u2705" if status == "Success" else "\u274c"
+
+    text = f"\U0001F50D *Transaction Details*\n\n"
+    text += f"{network_icon} *Network:* {network_name}\n"
+    text += f"{status_icon} *Status:* {status}\n"
+    text += f"\U0001F4C5 *Date:* {date_str}\n\n"
+
+    if details.get("token_transfer"):
+        text += f"\U0001F4B5 *Token Transfer:*\n"
+        text += f"  Amount: `{details['token_amount']} {details['token_symbol']}`\n"
+        text += f"  From: `{details['from']}`\n"
+        text += f"  To: `{details.get('token_to', details.get('to', 'Unknown'))}`\n"
+        native_val = details.get("value", "0")
+        if native_val and Decimal(native_val) > 0:
+            text += f"\n\U0001F4B0 *Native Value:* `{native_val} {details.get('symbol', '')}`\n"
+    else:
+        text += f"\U0001F4B0 *Amount:* `{details.get('value', '0')} {details.get('symbol', '')}`\n"
+        text += f"\U0001F4E4 *From:* `{details.get('from', 'Unknown')}`\n"
+        text += f"\U0001F4E5 *To:* `{details.get('to', 'Unknown')}`\n"
+
+    text += f"\n\U0001F517 *Tx Hash:*\n`{details['hash']}`"
+
+    return text
+
 
 def is_valid_address(address: str, network: str) -> bool:
     """Validate if address format is correct for the given network."""
@@ -2674,7 +3016,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Check USDT balance for any external address with auto network detection."""
+    """Check USDT balance for any external address, or look up transaction details by hash/link."""
     user_id = update.effective_user.id
     if not is_authorized(user_id):
         await update.message.reply_text(
@@ -2686,25 +3028,81 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if not args:
         await update.message.reply_text(
-            "\u26a0\ufe0f *Usage:* `/check <address>`\n\n"
-            "Example:\n"
-            "`/check 0x1234...` - Check EVM address (ETH/BSC/Polygon)\n"
-            "`/check T1234...` - Check Tron address",
+            "\u26a0\ufe0f *Usage:* `/check <address or tx_hash or explorer_link>`\n\n"
+            "*Address Check:*\n"
+            "`/check 0x1234...` - Check EVM address\n"
+            "`/check T1234...` - Check Tron address\n\n"
+            "*Transaction Lookup:*\n"
+            "`/check 0xabc...` (66 chars) - EVM tx hash\n"
+            "`/check abc...` (64 hex chars) - Tron tx hash\n"
+            "`/check https://etherscan.io/tx/0x...` - Explorer link",
             parse_mode="Markdown"
         )
         return
     
-    address = args[0].strip()
+    input_text = " ".join(args).strip()
+
+    tx_detected = detect_tx_hash(input_text)
+    if tx_detected:
+        networks, tx_hash = tx_detected
+        loading_msg = await update.message.reply_text(
+            "\u23f3 *Looking up transaction...*\n\n"
+            f"Hash: `{tx_hash[:10]}...{tx_hash[-6:]}`",
+            parse_mode="Markdown"
+        )
+
+        details = None
+        found_network = None
+        for network in networks:
+            net_type = NETWORKS.get(network, {}).get("type", "")
+            if net_type == "evm":
+                details = await fetch_evm_tx_details(network, tx_hash)
+            elif net_type == "tron":
+                details = await fetch_tron_tx_details(tx_hash)
+            elif net_type == "solana":
+                details = await fetch_solana_tx_details(tx_hash)
+            else:
+                continue
+            if details and not details.get("error"):
+                found_network = network
+                break
+
+        if not details or details.get("error"):
+            error_msg = details.get("error", "Transaction not found") if details else "Transaction not found"
+            await loading_msg.edit_text(
+                f"\u274c *Transaction Not Found*\n\n{error_msg}",
+                parse_mode="Markdown"
+            )
+            return
+
+        text = format_tx_details(details)
+        explorer_url = get_explorer_tx_url(found_network, tx_hash)
+        keyboard = [
+            [InlineKeyboardButton("\U0001F310 View on Explorer", url=explorer_url)],
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
+        ]
+
+        await loading_msg.edit_text(
+            text,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return
+
+    address = input_text
     detected = detect_network_from_address(address)
     
     if not detected:
         await update.message.reply_text(
-            "\u274c *Invalid Address*\n\n"
-            "Could not detect network from address format.\n"
+            "\u274c *Invalid Input*\n\n"
+            "Could not detect address or transaction hash.\n"
             "Supported formats:\n"
-            "\u2022 EVM (0x...)\n"
-            "\u2022 Tron (T...)\n"
-            "\u2022 Solana (base58)",
+            "\u2022 EVM address (0x... 42 chars)\n"
+            "\u2022 Tron address (T... 34 chars)\n"
+            "\u2022 Solana address (base58)\n"
+            "\u2022 EVM tx hash (0x... 66 chars)\n"
+            "\u2022 Tron tx hash (64 hex chars)\n"
+            "\u2022 Explorer link (etherscan, tronscan, etc.)",
             parse_mode="Markdown"
         )
         return
@@ -2735,6 +3133,7 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     
     try:
+        explorer_buttons = []
         if isinstance(detected, list):
             result_lines.append("\n*EVM Networks:*\n")
             for network in detected:
@@ -2746,6 +3145,10 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except Exception as e:
                     logger.error(f"Error checking {network}: {e}")
                     result_lines.append(f"\u2022 {network}: Error\n")
+            explorer_url = get_explorer_address_url(detected[0], address)
+            explorer_buttons.append([InlineKeyboardButton(
+                f"\U0001F310 View on Explorer", url=explorer_url
+            )])
         else:
             network = detected
             network_name = NETWORKS.get(network, {}).get("name", network)
@@ -2758,10 +3161,19 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 logger.error(f"Error checking {network}: {e}")
                 result_lines.append(f"\u274c Error checking balance: {str(e)}")
-        
+            explorer_url = get_explorer_address_url(network, address)
+            explorer_buttons.append([InlineKeyboardButton(
+                f"\U0001F310 View on Explorer", url=explorer_url
+            )])
+
+        keyboard = explorer_buttons + [
+            [InlineKeyboardButton("Home", callback_data="main_menu")]
+        ]
+
         await loading_msg.edit_text(
             "".join(result_lines),
-            parse_mode="Markdown"
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard)
         )
     except Exception as e:
         logger.error(f"Error in check_command: {e}")
@@ -4550,10 +4962,16 @@ async def do_check_balance_all(update, context, chat_id: int, user_id: int):
             if balance > Decimal("0"):
                 text += f"\U0001F4B0 {asset}: `{balance:.6f}`\n"
 
-    keyboard = [
-        [InlineKeyboardButton("Check Another", callback_data="menu_balance")],
-        [InlineKeyboardButton("Home", callback_data="main_menu")]
-    ]
+    keyboard = []
+    for wallet in wallets:
+        net = wallet["network"]
+        net_info = NETWORKS[net]
+        explorer_url = get_explorer_address_url(net, wallet["address"])
+        keyboard.append([InlineKeyboardButton(
+            f"\U0001F310 {net_info['name']} Explorer", url=explorer_url
+        )])
+    keyboard.append([InlineKeyboardButton("Check Another", callback_data="menu_balance")])
+    keyboard.append([InlineKeyboardButton("Home", callback_data="main_menu")])
 
     await msg.edit_caption(
         caption=text,
@@ -4629,7 +5047,9 @@ async def do_check_balance_network(update, context, chat_id: int, user_id: int, 
 
     text += f"\n*Address:*\n`{wallet['address']}`"
 
+    explorer_url = get_explorer_address_url(network, wallet["address"])
     keyboard = [
+        [InlineKeyboardButton("\U0001F310 View on Explorer", url=explorer_url)],
         [
             InlineKeyboardButton("Check Another", callback_data="menu_balance"),
             InlineKeyboardButton("Withdraw", callback_data=f"withdraw_{network}")
@@ -4687,10 +5107,16 @@ async def check_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if balance > Decimal("0"):
                     text += f"\U0001F4B0 {asset}: `{balance:.6f}`\n"
 
-        keyboard = [
-            [InlineKeyboardButton("Refresh", callback_data="balance_all")],
-            [InlineKeyboardButton("Home", callback_data="main_menu")]
-        ]
+        keyboard = []
+        for wallet in wallets:
+            net = wallet["network"]
+            net_info = NETWORKS[net]
+            explorer_url = get_explorer_address_url(net, wallet["address"])
+            keyboard.append([InlineKeyboardButton(
+                f"\U0001F310 {net_info['name']} Explorer", url=explorer_url
+            )])
+        keyboard.append([InlineKeyboardButton("Refresh", callback_data="balance_all")])
+        keyboard.append([InlineKeyboardButton("Home", callback_data="main_menu")])
 
         await edit_message_with_banner(
             query, "balance", text, InlineKeyboardMarkup(keyboard)
@@ -4758,7 +5184,9 @@ async def check_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         text += f"\n*Address:*\n`{wallet['address']}`"
 
+        explorer_url = get_explorer_address_url(network, wallet["address"])
         keyboard = [
+            [InlineKeyboardButton("\U0001F310 View on Explorer", url=explorer_url)],
             [
                 InlineKeyboardButton("Refresh", callback_data=f"balance_{network}"),
                 InlineKeyboardButton("Withdraw", callback_data=f"withdraw_{network}")
