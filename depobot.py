@@ -357,6 +357,10 @@ TOKENS = {
             "SOLANA": {
                 "address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
                 "decimals": 6
+            },
+            "TRON": {
+                "address": "TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8",
+                "decimals": 6
             }
         }
     },
@@ -1125,7 +1129,7 @@ class BalanceChecker:
             return {"balance": "0", "symbol": "USDC", "error": str(e)}
 
     @staticmethod
-    async def get_tron_token_balance(address: str, token_address: str) -> dict:
+    async def get_tron_token_balance(address: str, token_address: str, symbol: str = "USDT") -> dict:
         import aiohttp
         import asyncio
         headers = {"TRON-PRO-API-KEY": TRONGRID_API_KEY}
@@ -1145,15 +1149,15 @@ class BalanceChecker:
                                     balance = int(token[token_address])
                                     return {
                                         "balance": str(Decimal(balance) / Decimal(10 ** 6)),
-                                        "symbol": "USDT",
+                                        "symbol": symbol,
                                         "raw_balance": balance
                                     }
-                        return {"balance": "0", "symbol": "USDT", "raw_balance": 0}
+                        return {"balance": "0", "symbol": symbol, "raw_balance": 0}
             except Exception as e:
                 logger.error(f"Error getting Tron token balance (attempt {attempt + 1}): {e}")
                 if attempt < 2:
                     await asyncio.sleep(2 ** attempt)
-        return {"balance": "0", "symbol": "USDT", "error": "Rate limited"}
+        return {"balance": "0", "symbol": symbol, "error": "Rate limited"}
 
     @staticmethod
     async def get_token_balance(
@@ -1188,7 +1192,7 @@ class BalanceChecker:
                 )
             elif network_info["type"] == "tron":
                 return await BalanceChecker.get_tron_token_balance(
-                    address, network_token["address"]
+                    address, network_token["address"], token_info["symbol"]
                 )
         except Exception as e:
             logger.error(f"Error getting {token} balance on {network}: {e}")
